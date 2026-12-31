@@ -61,3 +61,11 @@ jobs:
           ./dist/veind tunnel ingress validate -c deploy/config.example.yml
           ./dist/veind tunnel ingress rule https://api.example.com/v1/users -c deploy/config.example.yml
           ./dist/veind-awslc tunnel ingress validate -c deploy/config.example.yml
+
+      - name: Differential ingress compatibility suite vs official cloudflared (1,200+ cases)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          python3 scripts/diff-ingress-vs-cloudflared.py --veind ./dist/veind --cloudflared /tmp/cloudflared --workers 4
+          python3 scripts/diff-ingress-vs-cloudflared.py --veind ./dist/veind-awslc --cloudflared /tmp/cloudflared --workers 4

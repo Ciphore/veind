@@ -136,6 +136,8 @@ pub fn run_with_handler(
         cfg.grace_period_ms,
         std.sys.Clock.now(),
     )
+    rt.ping_idle_ms = cfg.ping_idle_ms
+    rt.ping_timeout_ms = cfg.ping_timeout_ms
     run_supervisor_workers(move cfg, rt, metrics_addr, true)
     rt.drop()
 }
@@ -158,6 +160,8 @@ pub fn run_proxy(
             cfg.grace_period_ms,
             std.sys.Clock.now(),
         )
+        rt.ping_idle_ms = cfg.ping_idle_ms
+        rt.ping_timeout_ms = cfg.ping_timeout_ms
         run_supervisor_workers(move cfg, rt, metrics_addr, true)
         rt.drop()
     }

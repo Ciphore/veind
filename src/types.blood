@@ -246,6 +246,10 @@ pub struct TunnelConfig {
     pub edge_ip_version: EdgeIpVersion,
     /// Graceful drain window after unregistering on `SIGINT`/`SIGTERM` (default: 30_000 ms).
     pub grace_period_ms: u64,
+    /// Idle threshold before emitting an RFC 9113 HTTP/2 keepalive PING (default: 25_000 ms).
+    pub ping_idle_ms: u64 = 25_000u64,
+    /// Timeout awaiting peer activity / PING ACK before rotating edge IP (default: 10_000 ms).
+    pub ping_timeout_ms: u64 = 10_000u64,
     /// Optional explicit edge pool override (used by tests or custom edge IPs).
     pub edge_override: Option<EdgePool>,
     /// Optional TLS trust store PEM override (defaults to `CF_ROOT_CAS_PEM`).
@@ -270,6 +274,8 @@ pub fn TunnelConfig.new(move creds: TunnelCredentials, move fallback_ingress: In
         edge_region: "",
         edge_ip_version: EdgeIpVersion.Auto,
         grace_period_ms: 30_000u64,
+        ping_idle_ms: 25_000u64,
+        ping_timeout_ms: 10_000u64,
         edge_override: .None,
         edge_ca_pem: "",
         edge_sni: "",
@@ -292,6 +298,8 @@ pub fn TunnelConfig.for_handler(move creds: TunnelCredentials) -> TunnelConfig {
         edge_region: "",
         edge_ip_version: EdgeIpVersion.Auto,
         grace_period_ms: 30_000u64,
+        ping_idle_ms: 25_000u64,
+        ping_timeout_ms: 10_000u64,
         edge_override: .None,
         edge_ca_pem: "",
         edge_sni: "",
@@ -355,6 +363,8 @@ pub struct TunnelRuntime {
     pub json_logs: bool,
     pub config_file_path: str,
     pub grace_period_ms: u64,
+    pub ping_idle_ms: u64,
+    pub ping_timeout_ms: u64,
     pub start_mono_ns: u64,
 }
 
@@ -377,6 +387,8 @@ pub fn TunnelRuntime.new(
         json_logs: false,
         config_file_path: "",
         grace_period_ms: 30_000u64,
+        ping_idle_ms: 25_000u64,
+        ping_timeout_ms: 10_000u64,
         start_mono_ns,
     }
 }
@@ -406,6 +418,8 @@ pub fn TunnelRuntime.new_configured(
         json_logs,
         config_file_path: config_file_path.clone(),
         grace_period_ms,
+        ping_idle_ms: 25_000u64,
+        ping_timeout_ms: 10_000u64,
         start_mono_ns,
     }
 }
@@ -423,6 +437,8 @@ pub fn TunnelRuntime.share(rt: TunnelRuntime) -> TunnelRuntime {
         json_logs: rt.json_logs,
         config_file_path: rt.config_file_path.clone(),
         grace_period_ms: rt.grace_period_ms,
+        ping_idle_ms: rt.ping_idle_ms,
+        ping_timeout_ms: rt.ping_timeout_ms,
         start_mono_ns: rt.start_mono_ns,
     }
 }

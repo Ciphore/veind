@@ -1,7 +1,7 @@
 /// veind — lightweight, zero-GC Cloudflare Tunnel daemon and embeddable library in pure Blood.
 Package {
     name: "veind"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "veind.main"
     src: "src"
     caps: [.Stdio, .Fs, .Net, .Clock, .Random, .Env, .Process, .Scheduler]

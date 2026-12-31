@@ -22,7 +22,8 @@ VEIND_BIN="${VEIND_BIN:-$ROOT/dist/veind}"
 CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-cloudflared}"
 REQUESTS="${REQUESTS:-256}"
 CONCURRENCY="${CONCURRENCY:-16}"
-HA_CONNS="${HA_CONNS:-2}"
+# Official cloudflared clamps Quick Tunnels to 1 HA connection internally; default to 1 for parity.
+HA_CONNS="${HA_CONNS:-1}"
 SKIP_QUIC="${SKIP_QUIC:-0}"
 ORIGIN_CA="${ORIGIN_CA:-}"
 PAYLOAD_MB="${PAYLOAD_MB:-0}"
@@ -351,22 +352,33 @@ def wait_for_http200(host, ip, timeout=35.0):
         time.sleep(0.3)
     return False
 
+KEEPALIVE_RECYCLE_EXCS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+    ssl.SSLEOFError,
+)
+
 def run_load(host, ip, n_reqs, workers):
     ctx = ssl.create_default_context()
     per_w = [n_reqs // workers + (1 if i < (n_reqs % workers) else 0) for i in range(workers)]
     lats = []
     errs = 0
+    ka_reconnects = 0
     lock = threading.Lock()
 
     def worker(count):
-        nonlocal errs
+        nonlocal errs, ka_reconnects
         local_lats = []
         local_errs = 0
+        local_ka = 0
         conn = None
         for _ in range(count):
             t0 = time.monotonic()
             ok = False
-            for _attempt in range(2):
+            for attempt in range(2):
+                reused = conn is not None
                 try:
                     if conn is None:
                         conn = DirectHTTPSConnection(host, ip, 443, timeout=10, context=ctx)
@@ -376,13 +388,26 @@ def run_load(host, ip, n_reqs, workers):
                     if r.status == 200 and b.strip() == b"ok":
                         ok = True
                         break
+                    # Never retry HTTP 4xx/5xx or bad bodies — count immediately as an error.
                     conn.close()
                     conn = None
+                    break
+                except KEEPALIVE_RECYCLE_EXCS:
+                    if conn is not None:
+                        try: conn.close()
+                        except Exception: pass
+                        conn = None
+                    # Only reconnect once when an already-open keep-alive socket was recycled by the peer.
+                    if reused and attempt == 0:
+                        local_ka += 1
+                        continue
+                    break
                 except Exception:
                     if conn is not None:
                         try: conn.close()
                         except Exception: pass
                         conn = None
+                    break
             dt = (time.monotonic() - t0) * 1000.0
             if ok:
                 local_lats.append(dt)
@@ -394,6 +419,7 @@ def run_load(host, ip, n_reqs, workers):
         with lock:
             lats.extend(local_lats)
             errs += local_errs
+            ka_reconnects += local_ka
 
     t_start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
@@ -409,6 +435,7 @@ def run_load(host, ip, n_reqs, workers):
     return {
         "ok": len(lats),
         "err": errs,
+        "ka_reconnects": ka_reconnects,
         "elapsed": elapsed,
         "rps": len(lats) / elapsed if elapsed > 0 else 0.0,
         "p50": pct(50),
@@ -524,17 +551,19 @@ def run_soak(host, ip, pid, duration_s, workers):
     stop_at = time.monotonic() + duration_s
     ok = 0
     errs = 0
+    ka_reconnects = 0
     lock = threading.Lock()
     rss_start, _, cpu_start, _ = read_proc_stats(pid)
     rss_samples = [rss_start]
 
     def worker():
-        nonlocal ok, errs
+        nonlocal ok, errs, ka_reconnects
         conn = None
-        l_ok = l_err = 0
+        l_ok = l_err = l_ka = 0
         while time.monotonic() < stop_at:
             hit = False
-            for _ in range(2):
+            for attempt in range(2):
+                reused = conn is not None
                 try:
                     if conn is None:
                         conn = DirectHTTPSConnection(host, ip, 443, timeout=10, context=ctx)
@@ -544,13 +573,26 @@ def run_soak(host, ip, pid, duration_s, workers):
                     if r.status == 200 and b.strip() == b"ok":
                         hit = True
                         break
+                    # Never retry HTTP 4xx/5xx or bad bodies — count immediately as an error.
                     conn.close()
                     conn = None
+                    break
+                except KEEPALIVE_RECYCLE_EXCS:
+                    if conn is not None:
+                        try: conn.close()
+                        except Exception: pass
+                        conn = None
+                    # Only reconnect once on stale keep-alive peer recycle; report count explicitly.
+                    if reused and attempt == 0:
+                        l_ka += 1
+                        continue
+                    break
                 except Exception:
                     if conn is not None:
                         try: conn.close()
                         except Exception: pass
                         conn = None
+                    break
             if hit:
                 l_ok += 1
             else:
@@ -561,6 +603,7 @@ def run_soak(host, ip, pid, duration_s, workers):
         with lock:
             ok += l_ok
             errs += l_err
+            ka_reconnects += l_ka
 
     stop_mon = threading.Event()
     def monitor():
@@ -585,6 +628,7 @@ def run_soak(host, ip, pid, duration_s, workers):
         "secs": elapsed,
         "ok": ok,
         "err": errs,
+        "ka_reconnects": ka_reconnects,
         "rps": ok / elapsed if elapsed > 0 else 0.0,
         "rss_start": rss_start,
         "rss_end": rss_end,
@@ -711,6 +755,7 @@ def bench_one(label, cmd, bin_path, is_veind):
         "p99": res["p99"],
         "ok": res["ok"],
         "err": res["err"],
+        "ka_reconnects": res["ka_reconnects"],
         "stream": stream_res,
         "ws": ws_res,
         "soak": soak_res,
@@ -757,8 +802,8 @@ srv.shutdown()
 
 print()
 print(f"Results ({total_reqs} HTTPS requests @ {conc} conc, HA={ha_conns}, {platform.system()} {platform.machine()}):")
-print(f"{'Daemon':<22} {'Binary':>9} {'Cold':>7} {'Idle RSS':>10} {'Peak RSS':>10} {'CPU/req':>9} {'Req/s':>8} {'p50/p99 ms':>14} {'Err':>5}")
-print("-" * 102)
+print(f"{'Daemon':<22} {'Binary':>9} {'Cold':>7} {'Idle RSS':>10} {'Peak RSS':>10} {'CPU/req':>9} {'Req/s':>8} {'p50/p99 ms':>14} {'Err':>5} {'KA-rec':>6}")
+print("-" * 109)
 for r in runs:
     print(
         f"{r['label']:<22} "
@@ -769,7 +814,8 @@ for r in runs:
         f"{r['cpu_ms_req']:>6.2f} ms "
         f"{r['rps']:>8.1f} "
         f"{r['p50']:>6.1f}/{r['p99']:<6.1f} "
-        f"{r['err']:>5d}"
+        f"{r['err']:>5d} "
+        f"{r['ka_reconnects']:>6d}"
     )
 
 if any(r["stream"] or r["ws"] or r["soak"] for r in runs):
@@ -789,7 +835,7 @@ if any(r["stream"] or r["ws"] or r["soak"] for r in runs):
         if r["soak"]:
             k = r["soak"]
             parts.append(
-                f"Soak {k['secs']:.0f}s: {k['ok']} ok / {k['err']} err ({k['rps']:.1f} req/s), "
+                f"Soak {k['secs']:.0f}s: {k['ok']} ok / {k['err']} err ({k['ka_reconnects']} ka-rec, {k['rps']:.1f} req/s), "
                 f"RSS {k['rss_start']:.2f}->{k['rss_end']:.2f} MiB (peak {k['rss_peak']:.2f}), "
                 f"CPU {k['cpu_ms_req']:.2f}ms/req"
             )

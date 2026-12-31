@@ -6,11 +6,15 @@ namespace veind
 // and zero heap allocations during matching for patterns up to 256 NFA states.
 //
 // Supported RE2 constructs for Cloudflare Tunnel ingress `path` rules:
-//   - Literals & escapes (\., \/, \^, \$, \*, \+, \?, \(, \), \[, \], \{, \}, \|, \\, \t, \n, \r, \xHH)
-//   - Anchors: ^, $, \A, \z, \Z
+//   - Literals & strict RE2 escapes (\a, \f, \t, \n, \r, \v, \xHH, \x{H}, octal \0..\177,
+//     \Q...\E literal quoting, and escaped ASCII punctuation; unsupported escapes fail closed)
+//   - Anchors & boundaries: ^, $, \A, \z, \b, \B
 //   - Wildcard dot: . (any byte except '\n', or any byte with (?s))
-//   - Character classes: [abc], [a-z0-9_-], [^/], shorthand \d, \D, \w, \W, \s, \S
-//   - Groups & inline flags: (...), (?:...), (?i), (?-i), (?s), (?-s), (?i:...), (?s:...)
+//   - Character classes: [abc], [a-z0-9_-], [^/], shorthand \d, \D, \w, \W, \s, \S,
+//     and all 14 POSIX classes [:alnum:], [:alpha:], [:ascii:], [:blank:], [:cntrl:],
+//     [:digit:], [:graph:], [:lower:], [:print:], [:punct:], [:space:], [:upper:],
+//     [:word:], [:xdigit:] (plus negated [:^name:])
+//   - Groups & inline flags: (...), (?:...), (?P<name>...), (?i), (?-i), (?s), (?-s), (?m), (?-m)
 //   - Alternation: a|b|c (including empty branches)
 //   - Quantifiers: *, +, ?, *?, +?, ??, {m}, {m,}, {m,n}, {m,n}?
 
@@ -26,6 +30,10 @@ priv enum ReInst {
     Class { id: u16 },
     AnchorStart,
     AnchorEnd,
+    AnchorStartLine,
+    AnchorEndLine,
+    WordBoundary,
+    NotWordBoundary,
     Jump { to: u16 },
     Split { a: u16, b: u16 },
     Match,
@@ -62,6 +70,7 @@ pub fn PathRegex.clone_re(re: PathRegex) -> PathRegex {
 priv struct ReFlags {
     pub ci: bool,
     pub dot_nl: bool,
+    pub ml: bool,
 }
 
 priv struct ReCompiler {
@@ -230,18 +239,172 @@ priv fn ReCompiler.insert_at(mut c: ReCompiler, idx: u64, ins: ReInst) fails { T
     c.insts = move next
 }
 
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ascii_punct_byte(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8)
+        || (b >= 58u8 && b <= 64u8)
+        || (b >= 91u8 && b <= 96u8)
+        || (b >= 123u8 && b <= 126u8)
+}
+
+priv fn bytes_eq_ascii(buf: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if end - start != lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if buf[start + i] != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn class_fold_ascii_ci(mut cls: CharClass) {
+    let c: u8 = 65u8
+    while c <= 90u8 {
+        let lower = c + 32u8
+        if class_contains(cls, c) || class_contains(cls, lower) {
+            class_set_byte(mut cls, c)
+            class_set_byte(mut cls, lower)
+        }
+        c += 1u8
+    }
+}
+
+priv fn posix_class_by_name(buf: [u8], start: u64, end: u64) -> Option<CharClass> {
+    let cls = CharClass.empty()
+    if bytes_eq_ascii(buf, start, end, "alnum") {
+        class_set_range(mut cls, 48u8, 57u8, false)
+        class_set_range(mut cls, 65u8, 90u8, false)
+        class_set_range(mut cls, 97u8, 122u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "alpha") {
+        class_set_range(mut cls, 65u8, 90u8, false)
+        class_set_range(mut cls, 97u8, 122u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "ascii") {
+        class_set_range(mut cls, 0u8, 127u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "blank") {
+        class_set_byte(mut cls, 9u8)
+        class_set_byte(mut cls, 32u8)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "cntrl") {
+        class_set_range(mut cls, 0u8, 31u8, false)
+        class_set_byte(mut cls, 127u8)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "digit") {
+        class_set_range(mut cls, 48u8, 57u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "graph") {
+        class_set_range(mut cls, 33u8, 126u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "lower") {
+        class_set_range(mut cls, 97u8, 122u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "print") {
+        class_set_range(mut cls, 32u8, 126u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "punct") {
+        class_set_range(mut cls, 33u8, 47u8, false)
+        class_set_range(mut cls, 58u8, 64u8, false)
+        class_set_range(mut cls, 91u8, 96u8, false)
+        class_set_range(mut cls, 123u8, 126u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "space") {
+        class_set_byte(mut cls, 9u8)
+        class_set_byte(mut cls, 10u8)
+        class_set_byte(mut cls, 11u8)
+        class_set_byte(mut cls, 12u8)
+        class_set_byte(mut cls, 13u8)
+        class_set_byte(mut cls, 32u8)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "upper") {
+        class_set_range(mut cls, 65u8, 90u8, false)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "word") {
+        class_set_range(mut cls, 48u8, 57u8, false)
+        class_set_range(mut cls, 65u8, 90u8, false)
+        class_set_range(mut cls, 97u8, 122u8, false)
+        class_set_byte(mut cls, 95u8)
+        return .Some(cls)
+    }
+    if bytes_eq_ascii(buf, start, end, "xdigit") {
+        class_set_range(mut cls, 48u8, 57u8, false)
+        class_set_range(mut cls, 65u8, 70u8, false)
+        class_set_range(mut cls, 97u8, 102u8, false)
+        return .Some(cls)
+    }
+    .None
+}
+
+/// Checks whether `c.pat` at `pos` begins a POSIX bracket expression `[:...:]`.
+/// Returns `.Some(end_after_close)` if a closing `:]` is found before any `]` or `[`.
+priv fn find_posix_class_end(pat: [u8], pos: u64) -> Option<u64> {
+    if pos + 3u64 >= pat.len || pat[pos] != 91u8 || pat[pos + 1u64] != 58u8 {
+        return .None
+    }
+    let j = pos + 2u64
+    while j + 1u64 < pat.len {
+        if pat[j] == 58u8 && pat[j + 1u64] == 93u8 { // ':]'
+            return .Some(j + 2u64)
+        }
+        if pat[j] == 93u8 || pat[j] == 91u8 { // ']' or '[' before ':]'
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
 priv fn ReCompiler.read_escape_byte(mut c: ReCompiler) -> u8 fails { TunnelError } {
     if c.pos >= c.pat.len {
         fail TunnelError.BadConfig { msg: "trailing backslash in ingress path regex" }
     }
     let b = c.pat[c.pos]
     c.pos += 1u64
-    if b == 116u8 { return 9u8 }  // \t
+    if b == 97u8 { return 7u8 }   // \a
+    if b == 102u8 { return 12u8 } // \f
     if b == 110u8 { return 10u8 } // \n
     if b == 114u8 { return 13u8 } // \r
-    if b == 102u8 { return 12u8 } // \f
+    if b == 116u8 { return 9u8 }  // \t
     if b == 118u8 { return 11u8 } // \v
-    if b == 120u8 {               // \xHH
+    if b == 120u8 {               // \xHH or \x{H...}
+        if c.pos < c.pat.len && c.pat[c.pos] == 123u8 { // \x{...}
+            c.pos += 1u64
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while c.pos < c.pat.len && c.pat[c.pos] != 125u8 {
+                let .Some(hv) = hex_val_byte(c.pat[c.pos]) else {
+                    fail TunnelError.BadConfig { msg: "invalid hex digit in \\x{...} escape in ingress path regex" }
+                }
+                val = val * 16u64 + hv.to_u64()
+                digits += 1u64
+                if val > 127u64 {
+                    fail TunnelError.BadConfig { msg: "non-ASCII \\x{...} escape is unsupported in ingress path regex" }
+                }
+                c.pos += 1u64
+            }
+            if digits == 0u64 || c.pos >= c.pat.len || c.pat[c.pos] != 125u8 {
+                fail TunnelError.BadConfig { msg: "incomplete \\x{...} escape in ingress path regex" }
+            }
+            c.pos += 1u64
+            return val.to_u8()
+        }
         if c.pos + 2u64 > c.pat.len {
             fail TunnelError.BadConfig { msg: "incomplete \\xHH escape in ingress path regex" }
         }
@@ -252,9 +415,49 @@ priv fn ReCompiler.read_escape_byte(mut c: ReCompiler) -> u8 fails { TunnelError
             fail TunnelError.BadConfig { msg: "invalid hex digit in \\xHH escape" }
         }
         c.pos += 2u64
-        return hi * 16u8 + lo
+        let v = hi * 16u8 + lo
+        if v > 127u8 {
+            fail TunnelError.BadConfig { msg: "non-ASCII \\xHH escape is unsupported in ingress path regex" }
+        }
+        return v
     }
-    b
+    // RE2 octal escapes: \0 (1-3 octal digits) or 3-digit octal \[1-3][0-7][0-7] (ASCII <= 0o177).
+    // Single-digit \1..\9 are rejected as invalid escapes (matching RE2, which forbids backreferences).
+    if b >= 48u8 && b <= 55u8 {
+        let d0 = (b - 48u8).to_u64()
+        let has_d1 = c.pos < c.pat.len && c.pat[c.pos] >= 48u8 && c.pat[c.pos] <= 55u8
+        let has_d2 = has_d1 && c.pos + 1u64 < c.pat.len && c.pat[c.pos + 1u64] >= 48u8 && c.pat[c.pos + 1u64] <= 55u8
+        if b == 48u8 {
+            let val = d0
+            if has_d1 {
+                val = val * 8u64 + (c.pat[c.pos] - 48u8).to_u64()
+                c.pos += 1u64
+                if c.pos < c.pat.len && c.pat[c.pos] >= 48u8 && c.pat[c.pos] <= 55u8 {
+                    val = val * 8u64 + (c.pat[c.pos] - 48u8).to_u64()
+                    c.pos += 1u64
+                }
+            }
+            if val > 127u64 {
+                fail TunnelError.BadConfig { msg: "non-ASCII octal escape is unsupported in ingress path regex" }
+            }
+            return val.to_u8()
+        }
+        if has_d1 && has_d2 {
+            let d1 = (c.pat[c.pos] - 48u8).to_u64()
+            let d2 = (c.pat[c.pos + 1u64] - 48u8).to_u64()
+            let val = d0 * 64u64 + d1 * 8u64 + d2
+            c.pos += 2u64
+            if val > 127u64 {
+                fail TunnelError.BadConfig { msg: "non-ASCII octal escape is unsupported in ingress path regex" }
+            }
+            return val.to_u8()
+        }
+        fail TunnelError.BadConfig { msg: "invalid escape sequence in ingress path regex" }
+    }
+    if is_ascii_punct_byte(b) {
+        return b
+    }
+    fail TunnelError.BadConfig { msg: "invalid or unsupported escape sequence in ingress path regex" }
 }
 
 priv fn ReCompiler.parse_char_class(mut c: ReCompiler) fails { TunnelError } {
@@ -275,6 +478,31 @@ priv fn ReCompiler.parse_char_class(mut c: ReCompiler) fails { TunnelError } {
             break
         }
         first = false
+
+        // POSIX character class inside [...]: [:digit:], [:^alpha:], etc.
+        match find_posix_class_end(c.pat, c.pos) {
+            .Some(end_pos) => {
+                let name_start = c.pos + 2u64
+                let name_end = end_pos - 2u64
+                let p_neg = false
+                if name_start < name_end && c.pat[name_start] == 94u8 {
+                    p_neg = true
+                    name_start += 1u64
+                }
+                let .Some(pcls) = posix_class_by_name(c.pat, name_start, name_end) else {
+                    fail TunnelError.BadConfig { msg: "invalid POSIX character class in ingress path regex" }
+                }
+                if c.flags.ci {
+                    class_fold_ascii_ci(mut pcls)
+                }
+                let final_pcls = if p_neg { class_negate(pcls) } else { pcls }
+                class_or(mut cls, final_pcls)
+                c.pos = end_pos
+                continue
+            }
+            .None => ()
+        }
+
         let atom_byte: Option<u8> = .None
         if ch == 92u8 { // '\'
             c.pos += 1u64
@@ -301,6 +529,9 @@ priv fn ReCompiler.parse_char_class(mut c: ReCompiler) fails { TunnelError } {
             // Check for range `lo-hi` (where '-' is not followed immediately by ']').
             if c.pos + 1u64 < c.pat.len && c.pat[c.pos] == 45u8 && c.pat[c.pos + 1u64] != 93u8 {
                 c.pos += 1u64 // consume '-'
+                if find_posix_class_end(c.pat, c.pos) is .Some(_) {
+                    fail TunnelError.BadConfig { msg: "invalid character class range using POSIX class" }
+                }
                 let hi: u8 = if c.pat[c.pos] == 92u8 {
                     c.pos += 1u64
                     if c.pos >= c.pat.len {
@@ -380,8 +611,6 @@ priv fn ReCompiler.try_parse_brace_quant(mut c: ReCompiler) -> Option<(u64, Opti
 }
 
 priv fn ReCompiler.parse_alternation(mut c: ReCompiler) fails { TunnelError } {
-    let saved_flags = ReFlags { ci: c.flags.ci, dot_nl: c.flags.dot_nl }
-
     let first_start = c.insts.len()
     c.parse_concat()?
     if c.pos >= c.pat.len || c.pat[c.pos] != 124u8 { // no '|'
@@ -390,13 +619,13 @@ priv fn ReCompiler.parse_alternation(mut c: ReCompiler) fails { TunnelError } {
 
     // Multiple branches separated by '|': emit placeholder Jump at branch 0 end,
     // then prepend Split nodes at `first_start` for each subsequent branch.
+    // Note: per RE2, standalone flag toggles like `(?i)` persist across `|` within the same group.
     let end_jumps: Vec<u64> = []
     let j0 = c.emit(ReInst.Jump { to: 0u16 })?
     end_jumps.push(j0.to_u64())
 
     while c.pos < c.pat.len && c.pat[c.pos] == 124u8 {
         c.pos += 1u64 // consume '|'
-        c.flags = ReFlags { ci: saved_flags.ci, dot_nl: saved_flags.dot_nl }
         let b_start = c.insts.len()
         c.parse_concat()?
         let split_pos = first_start
@@ -431,57 +660,93 @@ priv fn ReCompiler.parse_concat(mut c: ReCompiler) fails { TunnelError } {
 
 priv fn ReCompiler.parse_quantified(mut c: ReCompiler) fails { TunnelError } {
     let atom_start = c.insts.len()
-    let is_quantifiable = c.parse_atom()?
+    let is_quantifiable = false
+    // Handle \Q...\E literal quoting: in RE2, a trailing quantifier applies only to the LAST byte.
+    if c.pos + 1u64 < c.pat.len && c.pat[c.pos] == 92u8 && c.pat[c.pos + 1u64] == 81u8 {
+        c.pos += 2u64
+        let q_start = c.pos
+        let q_end = c.pat.len
+        let scan = c.pos
+        while scan < c.pat.len {
+            if c.pat[scan] == 92u8 && scan + 1u64 < c.pat.len && c.pat[scan + 1u64] == 69u8 {
+                q_end = scan
+                c.pos = scan + 2u64
+                break
+            }
+            scan += 1u64
+        }
+        if q_end == c.pat.len { c.pos = c.pat.len }
+        let qi = q_start
+        while qi < q_end {
+            if qi + 1u64 == q_end {
+                atom_start = c.insts.len()
+                is_quantifiable = true
+            }
+            let ch = c.pat[qi]
+            let match_b = if c.flags.ci { ascii_lower_byte(ch) } else { ch }
+            let _ = c.emit(ReInst.Byte { b: match_b, ci: c.flags.ci })?
+            qi += 1u64
+        }
+    } else {
+        is_quantifiable = c.parse_atom()?
+    }
     let atom_end = c.insts.len()
 
-    // Handle zero or more chained quantifiers? RE2 forbids double quantifiers like `a**`,
-    // except lazy suffix `?` on `*`, `+`, `?`, `{m,n}`.
-    if c.pos >= c.pat.len { return }
-    let ch = c.pat[c.pos]
-    if ch == 42u8 || ch == 43u8 || ch == 63u8 { // '*', '+', '?'
-        if !is_quantifiable {
-            fail TunnelError.BadConfig { msg: "missing argument to repetition operator in ingress path regex" }
-        }
-        c.pos += 1u64
-        if c.pos < c.pat.len && c.pat[c.pos] == 63u8 {
-            c.pos += 1u64 // optional non-greedy '?'
-        }
-        if atom_start == atom_end {
-            // Empty group quantified (e.g. `(?:)*`): no-op.
-            return
-        }
-        if ch == 63u8 { // '?' -> Split(atom, after)
-            let after_pc = (atom_end + 1u64).to_u16()
-            c.insert_at(atom_start, ReInst.Split { a: (atom_start + 1u64).to_u16(), b: after_pc })?
-        } else if ch == 42u8 { // '*' -> Split(atom, after), atom..., Jump(split)
-            let after_pc = (atom_end + 2u64).to_u16()
-            c.insert_at(atom_start, ReInst.Split { a: (atom_start + 1u64).to_u16(), b: after_pc })?
-            let _ = c.emit(ReInst.Jump { to: atom_start.to_u16() })?
-        } else { // '+' -> atom..., Split(atom, after)
-            let after_pc = (atom_end + 1u64).to_u16()
-            let _ = c.emit(ReInst.Split { a: atom_start.to_u16(), b: after_pc })?
-        }
-    } else if ch == 123u8 { // possible '{m,n}'
-        match c.try_parse_brace_quant()? {
-            .Some((min_rep, max_opt)) => {
-                if !is_quantifiable {
-                    fail TunnelError.BadConfig { msg: "missing argument to counted repetition in ingress path regex" }
-                }
-                if c.pos < c.pat.len && c.pat[c.pos] == 63u8 {
-                    c.pos += 1u64 // optional non-greedy '?'
-                }
-                if atom_start == atom_end { return }
-                c.apply_counted_repeat(atom_start, atom_end, min_rep, max_opt)?
+    // Handle single quantifier (+ optional non-greedy '?').
+    let saw_quant = false
+    if c.pos < c.pat.len {
+        let ch = c.pat[c.pos]
+        if ch == 42u8 || ch == 43u8 || ch == 63u8 { // '*', '+', '?'
+            if !is_quantifiable {
+                fail TunnelError.BadConfig { msg: "missing argument to repetition operator in ingress path regex" }
             }
-            .None => ()
+            saw_quant = true
+            c.pos += 1u64
+            if c.pos < c.pat.len && c.pat[c.pos] == 63u8 {
+                c.pos += 1u64 // optional non-greedy '?'
+            }
+            if atom_start < atom_end {
+                if ch == 63u8 { // '?' -> Split(atom, after)
+                    let after_pc = (atom_end + 1u64).to_u16()
+                    c.insert_at(atom_start, ReInst.Split { a: (atom_start + 1u64).to_u16(), b: after_pc })?
+                } else if ch == 42u8 { // '*' -> Split(atom, after), atom..., Jump(split)
+                    let after_pc = (atom_end + 2u64).to_u16()
+                    c.insert_at(atom_start, ReInst.Split { a: (atom_start + 1u64).to_u16(), b: after_pc })?
+                    let _ = c.emit(ReInst.Jump { to: atom_start.to_u16() })?
+                } else { // '+' -> atom..., Split(atom, after)
+                    let after_pc = (atom_end + 1u64).to_u16()
+                    let _ = c.emit(ReInst.Split { a: atom_start.to_u16(), b: after_pc })?
+                }
+            }
+        } else if ch == 123u8 { // possible '{m,n}'
+            match c.try_parse_brace_quant()? {
+                .Some((min_rep, max_opt)) => {
+                    if !is_quantifiable {
+                        fail TunnelError.BadConfig { msg: "missing argument to counted repetition in ingress path regex" }
+                    }
+                    saw_quant = true
+                    if c.pos < c.pat.len && c.pat[c.pos] == 63u8 {
+                        c.pos += 1u64 // optional non-greedy '?'
+                    }
+                    if atom_start < atom_end {
+                        c.apply_counted_repeat(atom_start, atom_end, min_rep, max_opt)?
+                    }
+                }
+                .None => ()
+            }
         }
     }
 
-    // Reject illegal stacked repetition like `a**` or `a++`.
-    if c.pos < c.pat.len {
+    // Reject illegal stacked repetition like `a**`, `a++`, `a???`, `a{2}{3}`, `a+{2}`.
+    if saw_quant && c.pos < c.pat.len {
         let nxt = c.pat[c.pos]
         if nxt == 42u8 || nxt == 43u8 || nxt == 63u8 {
             fail TunnelError.BadConfig { msg: "nested repetition operator in ingress path regex" }
+        }
+        if nxt == 123u8 {
+            if c.try_parse_brace_quant()? is .Some(_) {
+                fail TunnelError.BadConfig { msg: "nested repetition operator in ingress path regex" }
+            }
         }
     }
 }
@@ -594,13 +859,13 @@ priv fn ReCompiler.parse_atom(mut c: ReCompiler) -> bool fails { TunnelError } {
     }
     if ch == 94u8 { // '^'
         c.pos += 1u64
-        let _ = c.emit(ReInst.AnchorStart)?
-        return false
+        let _ = c.emit(if c.flags.ml { ReInst.AnchorStartLine } else { ReInst.AnchorStart })?
+        return true
     }
     if ch == 36u8 { // '$'
         c.pos += 1u64
-        let _ = c.emit(ReInst.AnchorEnd)?
-        return false
+        let _ = c.emit(if c.flags.ml { ReInst.AnchorEndLine } else { ReInst.AnchorEnd })?
+        return true
     }
     if ch == 46u8 { // '.'
         c.pos += 1u64
@@ -617,39 +882,79 @@ priv fn ReCompiler.parse_atom(mut c: ReCompiler) -> bool fails { TunnelError } {
             fail TunnelError.BadConfig { msg: "ingress path regex nesting exceeds ${MAX_PARSE_DEPTH}" }
         }
         c.pos += 1u64
-        let saved = ReFlags { ci: c.flags.ci, dot_nl: c.flags.dot_nl }
-        // Check for `(?:...)`, `(?i)`, `(?-i)`, `(?s)`, `(?-s)`, `(?i:...)`
+        let saved = ReFlags { ci: c.flags.ci, dot_nl: c.flags.dot_nl, ml: c.flags.ml }
+        // Check for `(?:...)`, `(?P<name>...)`, `(?i)`, `(?-i)`, `(?s)`, `(?m)`, `(?i:...)`
         if c.pos < c.pat.len && c.pat[c.pos] == 63u8 { // '?'
             c.pos += 1u64
-            let neg = false
-            let saw_flag = false
-            while c.pos < c.pat.len {
-                let fc = c.pat[c.pos]
-                if fc == 45u8 { // '-'
-                    neg = true
-                    c.pos += 1u64
-                } else if fc == 105u8 { // 'i'
-                    c.flags.ci = !neg
-                    saw_flag = true
-                    c.pos += 1u64
-                } else if fc == 115u8 { // 's'
-                    c.flags.dot_nl = !neg
-                    saw_flag = true
-                    c.pos += 1u64
-                } else if fc == 109u8 || fc == 85u8 { // 'm' or 'U' (accepted RE2 flags)
-                    saw_flag = true
-                    c.pos += 1u64
-                } else if fc == 58u8 { // ':' non-capturing group
-                    c.pos += 1u64
-                    break
-                } else if fc == 41u8 { // ')' standalone flag toggle like `(?i)`
-                    if !saw_flag {
-                        fail TunnelError.BadConfig { msg: "empty group '(?)' in ingress path regex" }
+            if c.pos < c.pat.len && c.pat[c.pos] == 80u8 { // '(?P<name>...)'
+                c.pos += 1u64
+                if c.pos >= c.pat.len || c.pat[c.pos] != 60u8 { // '<'
+                    fail TunnelError.BadConfig { msg: "invalid named capture group in ingress path regex" }
+                }
+                c.pos += 1u64
+                let name_len: u64 = 0u64
+                while c.pos < c.pat.len && c.pat[c.pos] != 62u8 { // '>'
+                    if !is_ascii_word_byte(c.pat[c.pos]) {
+                        fail TunnelError.BadConfig { msg: "invalid character in named capture group in ingress path regex" }
                     }
+                    name_len += 1u64
                     c.pos += 1u64
-                    return false
-                } else {
-                    fail TunnelError.BadConfig { msg: "unsupported group syntax '(?...)' in ingress path regex" }
+                }
+                if name_len == 0u64 || c.pos >= c.pat.len || c.pat[c.pos] != 62u8 {
+                    fail TunnelError.BadConfig { msg: "invalid named capture group in ingress path regex" }
+                }
+                c.pos += 1u64
+            } else {
+                let neg = false
+                let saw_flag = false
+                let saw_flag_after_neg = false
+                let closed_flags = false
+                while c.pos < c.pat.len {
+                    let fc = c.pat[c.pos]
+                    if fc == 45u8 { // '-'
+                        if neg {
+                            fail TunnelError.BadConfig { msg: "duplicate '-' in group flags in ingress path regex" }
+                        }
+                        neg = true
+                        c.pos += 1u64
+                    } else if fc == 105u8 { // 'i'
+                        c.flags.ci = !neg
+                        saw_flag = true
+                        if neg { saw_flag_after_neg = true }
+                        c.pos += 1u64
+                    } else if fc == 115u8 { // 's'
+                        c.flags.dot_nl = !neg
+                        saw_flag = true
+                        if neg { saw_flag_after_neg = true }
+                        c.pos += 1u64
+                    } else if fc == 109u8 { // 'm'
+                        c.flags.ml = !neg
+                        saw_flag = true
+                        if neg { saw_flag_after_neg = true }
+                        c.pos += 1u64
+                    } else if fc == 85u8 { // 'U' (ungreedy default; boolean matching invariant)
+                        saw_flag = true
+                        if neg { saw_flag_after_neg = true }
+                        c.pos += 1u64
+                    } else if fc == 58u8 { // ':' non-capturing group
+                        if neg && !saw_flag_after_neg {
+                            fail TunnelError.BadConfig { msg: "missing flag after '-' in ingress path regex" }
+                        }
+                        c.pos += 1u64
+                        closed_flags = true
+                        break
+                    } else if fc == 41u8 { // ')' standalone flag toggle like `(?i)` or RE2 no-op `(?)`
+                        if neg && !saw_flag_after_neg {
+                            fail TunnelError.BadConfig { msg: "missing flag after '-' in ingress path regex" }
+                        }
+                        c.pos += 1u64
+                        return false
+                    } else {
+                        fail TunnelError.BadConfig { msg: "unsupported group syntax '(?...)' in ingress path regex" }
+                    }
+                }
+                if !closed_flags {
+                    fail TunnelError.BadConfig { msg: "unclosed group '(?...' in ingress path regex" }
                 }
             }
         }
@@ -672,12 +977,22 @@ priv fn ReCompiler.parse_atom(mut c: ReCompiler) -> bool fails { TunnelError } {
         if esc == 65u8 { // \A
             c.pos += 1u64
             let _ = c.emit(ReInst.AnchorStart)?
-            return false
+            return true
         }
-        if esc == 122u8 || esc == 90u8 { // \z, \Z
+        if esc == 122u8 { // \z (note: Go RE2 rejects \Z)
             c.pos += 1u64
             let _ = c.emit(ReInst.AnchorEnd)?
-            return false
+            return true
+        }
+        if esc == 98u8 { // \b
+            c.pos += 1u64
+            let _ = c.emit(ReInst.WordBoundary)?
+            return true
+        }
+        if esc == 66u8 { // \B
+            c.pos += 1u64
+            let _ = c.emit(ReInst.NotWordBoundary)?
+            return true
         }
         match shorthand_class(esc) {
             .Some(cls) => {
@@ -708,7 +1023,7 @@ pub fn PathRegex.compile(pattern: str) -> PathRegex fails { TunnelError } {
         pat: bytes,
         pos: 0u64,
         depth: 0u64,
-        flags: ReFlags { ci: false, dot_nl: false },
+        flags: ReFlags { ci: false, dot_nl: false, ml: false },
         insts: Vec.with_capacity(32u64),
         classes: [],
     }
@@ -736,13 +1051,20 @@ priv fn bit256_set(mut bits: [u64; 4], pc: u16) {
     bits[idx] = bits[idx] | (1u64 << bit)
 }
 
+priv fn at_word_boundary(bytes: [u8], pos: u64) -> bool {
+    let prev_w = pos > 0u64 && is_ascii_word_byte(bytes[pos - 1u64])
+    let curr_w = pos < bytes.len && is_ascii_word_byte(bytes[pos])
+    prev_w != curr_w
+}
+
 priv fn add_state_256(
     re: PathRegex,
     start_pc: u16,
     pos: u64,
-    input_len: u64,
+    bytes: [u8],
     mut bits: [u64; 4],
 ) {
+    let input_len = bytes.len
     let stack: [u16; 256] = [0u16; 256]
     let sp: u64 = 0u64
     stack[0] = start_pc
@@ -766,6 +1088,18 @@ priv fn add_state_256(
             .AnchorEnd => {
                 if pos == input_len && sp < 256u64 { stack[sp] = pc + 1u16; sp += 1u64 }
             }
+            .AnchorStartLine => {
+                if (pos == 0u64 || bytes[pos - 1u64] == 10u8) && sp < 256u64 { stack[sp] = pc + 1u16; sp += 1u64 }
+            }
+            .AnchorEndLine => {
+                if (pos == input_len || bytes[pos] == 10u8) && sp < 256u64 { stack[sp] = pc + 1u16; sp += 1u64 }
+            }
+            .WordBoundary => {
+                if at_word_boundary(bytes, pos) && sp < 256u64 { stack[sp] = pc + 1u16; sp += 1u64 }
+            }
+            .NotWordBoundary => {
+                if !at_word_boundary(bytes, pos) && sp < 256u64 { stack[sp] = pc + 1u16; sp += 1u64 }
+            }
             _ => ()
         }
     }
@@ -787,10 +1121,11 @@ priv fn add_state_vec(
     re: PathRegex,
     start_pc: u16,
     pos: u64,
-    input_len: u64,
+    bytes: [u8],
     mut bits: Vec<u64>,
     mut stack: Vec<u16>,
 ) {
+    let input_len = bytes.len
     stack.clear()
     stack.push(start_pc)
     while stack.len() > 0u64 {
@@ -810,6 +1145,18 @@ priv fn add_state_vec(
             }
             .AnchorEnd => {
                 if pos == input_len { stack.push(pc + 1u16) }
+            }
+            .AnchorStartLine => {
+                if pos == 0u64 || bytes[pos - 1u64] == 10u8 { stack.push(pc + 1u16) }
+            }
+            .AnchorEndLine => {
+                if pos == input_len || bytes[pos] == 10u8 { stack.push(pc + 1u16) }
+            }
+            .WordBoundary => {
+                if at_word_boundary(bytes, pos) { stack.push(pc + 1u16) }
+            }
+            .NotWordBoundary => {
+                if !at_word_boundary(bytes, pos) { stack.push(pc + 1u16) }
             }
             _ => ()
         }
@@ -835,7 +1182,7 @@ pub fn PathRegex.is_match(re: PathRegex, input: str) -> bool {
         let pos: u64 = 0u64
         while pos < n {
             // Unanchored search: allow a new match attempt to start at every input offset.
-            add_state_256(re, 0u16, pos, n, mut curr)
+            add_state_256(re, 0u16, pos, bytes, mut curr)
             if bit256_has(curr, re.match_pc) { return true }
             let ch = bytes[pos]
             let next: [u64; 4] = [0u64; 4]
@@ -848,7 +1195,7 @@ pub fn PathRegex.is_match(re: PathRegex, input: str) -> bool {
                         if (word & 1u64) != 0u64 {
                             let pc = (w * 64u64 + b_idx).to_u16()
                             if inst_matches_byte(re, re.insts[pc.to_u64()], ch) {
-                                add_state_256(re, pc + 1u16, pos + 1u64, n, mut next)
+                                add_state_256(re, pc + 1u16, pos + 1u64, bytes, mut next)
                             }
                         }
                         word = word >> 1u64
@@ -860,7 +1207,7 @@ pub fn PathRegex.is_match(re: PathRegex, input: str) -> bool {
             curr = next
             pos += 1u64
         }
-        add_state_256(re, 0u16, n, n, mut curr)
+        add_state_256(re, 0u16, n, bytes, mut curr)
         return bit256_has(curr, re.match_pc)
     }
 
@@ -873,7 +1220,7 @@ pub fn PathRegex.is_match(re: PathRegex, input: str) -> bool {
     let stack: Vec<u16> = Vec.with_capacity(64u64)
     let pos: u64 = 0u64
     while pos < n {
-        add_state_vec(re, 0u16, pos, n, mut curr, mut stack)
+        add_state_vec(re, 0u16, pos, bytes, mut curr, mut stack)
         if bitvec_has(curr, re.match_pc) { return true }
         let ch = bytes[pos]
         let zi: u64 = 0u64
@@ -887,7 +1234,7 @@ pub fn PathRegex.is_match(re: PathRegex, input: str) -> bool {
                     if (word & 1u64) != 0u64 {
                         let pc = (w * 64u64 + b_idx).to_u16()
                         if inst_matches_byte(re, re.insts[pc.to_u64()], ch) {
-                            add_state_vec(re, pc + 1u16, pos + 1u64, n, mut next, mut stack)
+                            add_state_vec(re, pc + 1u16, pos + 1u64, bytes, mut next, mut stack)
                         }
                     }
                     word = word >> 1u64
@@ -900,6 +1247,6 @@ pub fn PathRegex.is_match(re: PathRegex, input: str) -> bool {
         while ci < words { curr[ci] = next[ci]; ci += 1u64 }
         pos += 1u64
     }
-    add_state_vec(re, 0u16, n, n, mut curr, mut stack)
+    add_state_vec(re, 0u16, n, bytes, mut curr, mut stack)
     bitvec_has(curr, re.match_pc)
 }

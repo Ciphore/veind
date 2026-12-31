@@ -1,6 +1,6 @@
 namespace veind
 
-pub const VEIND_VERSION: str = "0.2.0"
+pub const VEIND_VERSION: str = "0.2.1"
 
 priv fn print_usage() needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(2_560u64)
@@ -692,6 +692,8 @@ pub fn run_cli(tls_label: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys
             edge_region: eff_region,
             edge_ip_version: edge_ip_ver,
             grace_period_ms: eff_grace_ms,
+            ping_idle_ms: 25_000u64,
+            ping_timeout_ms: 10_000u64,
             edge_override: .None,
             edge_ca_pem: "",
             edge_sni: "",

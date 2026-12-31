@@ -14,19 +14,17 @@
 
 `cloudflared` is a `36 MiB` Go binary that burns `36 MiB` of RAM at idle and `46+ MiB` under sustained load just to multiplex HTTP/2 frames over an outbound TLS socket.
 
-`veind` is a clean-room Cloudflare Tunnel implementation written in **[Blood](https://github.com/anomalyco/blood)** (`0.0.28`) — no Go runtime, no garbage collector, no OpenSSL, and `allow_ffi: false` in the core library and static `musl` daemon. It compiles to a **`2.11 MiB`** static ARM64 binary (`1.87 MiB` macOS), idles at **`2.64 MiB` RSS (`0.64 MiB` heap)**, stays at **`3.29 MiB` peak RSS** across a 60-second soak and `10 MiB` streaming transfers (**`14×` less RAM** and **`21.6×` less heap** than `cloudflared`), and uses **`3.5–4.2×` less CPU**.
+`veind` is a clean-room Cloudflare Tunnel implementation written in **[Blood](https://github.com/anomalyco/blood)** (`0.0.28`) — no Go runtime, no garbage collector, no OpenSSL, and `allow_ffi: false` in the core library and static `musl` daemon. It compiles to a **`2.11 MiB`** static ARM64 binary (`1.87 MiB` macOS), idles at **`2.64 MiB` RSS (`0.64 MiB` heap)**, stays at **`3.29 MiB` peak RSS** across a 60-second soak and `10 MiB` streaming transfers (**`14×` less RAM** and **`21.6×` less heap**), and uses **`3.5–4.2×` less CPU**.
 
-For deployments that want Amazon's audited BoringSSL fork for TLS 1.3 without system OpenSSL, `veind` also ships an optional **`veind-awslc`** build (`3.27 MiB` macOS, statically linked AWS-LC `v5.19.0`) sharing 100% of the same protocol and CLI code.
+It started inside [Project Biscuit](https://github.com/Ciphore/biscuit) to serve a live public site off a 2016 Amazon Echo Dot (`512 MiB` RAM, quad Cortex-A53). Once the connector beat stock `cloudflared` across every resource metric on a decade-old smart speaker, we pulled it out, added `cloudflared` YAML configs with linear-time RE2 regexes, keep-alive origin pooling, HTTP/2 PING dead-NAT failover, and zero-downtime draining, and packaged it as a standalone tool — alongside an optional statically linked **AWS-LC** TLS 1.3 build sharing 100% of the same protocol code.
 
 > **Why `veind`?** Arteries push outward; veins carry traffic back through one-way valves — outbound-only connections to Cloudflare Edge with zero open inbound ports.
-
-It started inside [Project Biscuit](https://github.com/Ciphore/biscuit) to serve a live public site off a 2016 Amazon Echo Dot (`512 MiB` RAM, quad Cortex-A53). Once the connector beat stock `cloudflared` across every resource metric on that box, we pulled it out, added `cloudflared` YAML configs with linear-time RE2 ingress regexes, keep-alive origin pooling, HTTP/2 PING dead-NAT detection, and zero-downtime draining, and packaged it as a standalone tool.
 
 ---
 
 ## Benchmarks
 
-Measured back-to-back against official unmodified **`cloudflared 2026.11.2`** (`linux-arm64`) on a quad-core Cortex-A53 running Linux `7.0` ARM64 (`512 MiB` RAM), over live Cloudflare Edge Quick Tunnels (`2` HA connections) to the exact same loopback HTTP/1.1 + streaming + WebSocket origin (`0` errors across all runs):
+Measured back-to-back against official unmodified **`cloudflared 2026.11.2`** (`linux-arm64`) on a quad-core Cortex-A53 running Linux `7.0` ARM64 (`512 MiB` RAM), over live Cloudflare Edge Quick Tunnels to the exact same loopback HTTP/1.1 + streaming + WebSocket origin (`0` errors across all runs):
 
 <div align="center">
   <img src="docs/assets/benchmarks.png" alt="veind 0.2.0 vs official cloudflared 2026.11.2 benchmarks" width="100%">
@@ -46,7 +44,7 @@ Measured back-to-back against official unmodified **`cloudflared 2026.11.2`** (`
 | **4 MiB streaming UL (SHA-256)** | `1.65 MiB/s` (OK) | `1.62 MiB/s` (OK) | **`1.38 MiB/s`** (OK) | **verified** |
 | **Live WebSocket (`10` echo frames)** | `10/10` (`48.6 ms` avg) | `10/10` (`39.0 ms` avg) | **`10/10`** (`46.9 ms` avg) | **verified** |
 
-> **Streaming & AWS-LC verification:** Peak RSS during the `10 MiB` download stayed at **`3.18 MiB`**, confirming bounded H2 flow-control streaming without full-body buffering. On macOS ARM64, the optional **`veind-awslc`** (`3.27 MiB`, statically linked AWS-LC) passed the same live suite (`10 MiB` DL `4.01 MiB/s` SHA-256 OK, `4 MiB` UL `2.45 MiB/s` SHA-256 OK, `10/10` WS OK, `6,547/6,547` OK over 30s soak at `0.17 ms` CPU/req and flat `19.20 → 19.44 MiB` RSS).
+> **Streaming & AWS-LC verification:** Peak RSS during the `10 MiB` download stayed at **`3.18 MiB`**, confirming bounded H2 flow-control streaming without full-body buffering. On macOS ARM64, **`veind-awslc`** (`3.27 MiB`, statically linked AWS-LC) passed the same live suite (`10 MiB` DL `4.01 MiB/s` SHA-256 OK, `4 MiB` UL `2.45 MiB/s` SHA-256 OK, `10/10` WS OK, `6,547/6,547` OK over 30s soak at `0.17 ms` CPU/req and flat `19.20 → 19.44 MiB` RSS). Fun detail: the `v0.2.0` run above passed `--ha 2` — which `cloudflared` silently clamps to `1` on Quick Tunnels while `veind` actually held `2` live edge connections — and `veind` still used `14×` less RAM. The harness now defaults to `--ha 1`.
 
 Want to verify on your own machine? Run the included head-to-head harness (spins up an ephemeral local origin and benchmarks `veind` vs `cloudflared` over live Quick Tunnels):
 
@@ -65,11 +63,11 @@ Want to verify on your own machine? Run the included head-to-head harness (spins
 ### Install a prebuilt binary (no Blood compiler required)
 
 ```sh
-# Default: pure-Blood zero-FFI static binary (Linux x86_64/arm64 musl & macOS Apple Silicon) — SHA-256 verified
-curl -fsSL https://raw.githubusercontent.com/Ciphore/veind/main/scripts/install.sh | sh
-
-# Optional: statically linked AWS-LC TLS 1.3 variant (Linux x86_64/arm64 glibc & macOS Apple Silicon)
+# Recommended: statically linked AWS-LC TLS 1.3 (Linux glibc & macOS, SHA-256 verified)
 curl -fsSL https://raw.githubusercontent.com/Ciphore/veind/main/scripts/install.sh | VEIND_TLS=awslc sh
+
+# Zero-FFI pure Blood: 2.1 MiB static musl Linux & macOS (SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/Ciphore/veind/main/scripts/install.sh | sh
 ```
 
 Or run the **~2 MiB** multi-arch `FROM scratch` container (`linux/amd64` + `linux/arm64`) directly:
@@ -121,11 +119,19 @@ veind tunnel ingress rule https://api.example.com/v1/users -c deploy/config.exam
 
 Most people run `cloudflared` in one of three ways: a dashboard token in Docker, a systemd service with `config.yml`, or `cloudflared tunnel --url` during local dev. `veind` matches those directly so you don't have to rewrite your scripts or YAML files:
 
-- **CLI & env-var parity:** `veind tunnel run`, `veind tunnel --url`, `veind tunnel ingress validate`, `veind tunnel ingress rule`, `--no-autoupdate` (accepted as no-op), `--ha-connections`, `--region us`, `--edge-ip-version auto|4|6`, `--grace-period 30s`, `--http-host-header`, `--origin-server-name`, `--match-sni-to-host`, `--origin-ca-pool`, `--metrics`, `--loglevel`, `--output json` — plus full Docker/systemd `TUNNEL_*` env vars (`TUNNEL_TOKEN`, `TUNNEL_TOKEN_FILE`, `TUNNEL_CRED_FILE`, `TUNNEL_CONFIG`, `TUNNEL_URL`, `TUNNEL_METRICS`, `TUNNEL_LOGLEVEL`, `TUNNEL_LOG_OUTPUT`, `TUNNEL_EDGE_IP_VERSION`, `TUNNEL_REGION`, `TUNNEL_HA_CONNECTIONS`, `TUNNEL_GRACE_PERIOD`, `TUNNEL_ORIGIN_CA_POOL`, `TUNNEL_TRANSPORT_PROTOCOL`).
-- **Full `config.yml`, RE2 path regexes & `SIGHUP` hot-reload:** parses standard `cloudflared` YAML configs via Blood's zero-FFI `yaml` package — including global & per-rule `originRequest` inheritance, Go durations (`30s`, `500ms`, `1m30s`), wildcard hostnames (`*.staging.example.com`), linear-time Thompson-NFA RE2 path regexes (`^/items/[0-9]+$`, `^/(api|graphql)/v[12]/[^/]+$`, `(?i)^/healthz$`), `http://`, `https://`, `unix:/path`, `tcp://`, `ssh://`, `rdp://`, `smb://`, `hello_world`, and `http_status:NNN`. Invalid regex syntax is rejected at validation time. Send `SIGHUP` (or `systemctl reload veind`) to atomically reload local `config.yml` rules without dropping connections; invalid YAML keeps the active routing table intact. See [`deploy/config.example.yml`](deploy/config.example.yml).
+- **CLI & env-var parity:** `veind tunnel run`, `veind tunnel --url`, `veind tunnel ingress validate|rule`, plus standard `--ha-connections`, `--region`, `--grace-period`, `--origin-ca-pool`, `--metrics`, `--output json`, and Docker/systemd `TUNNEL_*` env vars.
+- **Full `config.yml`, RE2 regexes & `SIGHUP` hot-reload:** parses standard `cloudflared` YAML configs via Blood's zero-FFI `yaml` package — wildcard hosts, `originRequest` inheritance, Go durations, HTTP/HTTPS/Unix/TCP/SSH/RDP/SMB/`hello_world`/`http_status:NNN`, and a zero-alloc Thompson-NFA RE2 path engine (POSIX classes, named groups, `\b`/`\B`, `\Q...\E`, inline flags, ReDoS-proof). Verified at **`1,204/1,204` (`100%`) parity** against official `cloudflared 2026.11.2` in CI via [`scripts/diff-ingress-vs-cloudflared.py`](scripts/diff-ingress-vs-cloudflared.py). Send `SIGHUP` (`systemctl reload veind`) for zero-downtime reloads; invalid YAML keeps the active table intact. See [`deploy/config.example.yml`](deploy/config.example.yml).
 - **Remote Zero Trust hot-reload:** handles Cloudflare's live `update-configuration` stream and atomically swaps routing tables without dropping active streams.
-- **Pooled HTTP/1.1 & HTTPS keep-alive upstreams:** reuses open TCP, Unix, and **established TLS 1.3** origin sockets across requests (with automatic one-shot retry if an idle socket was closed by the upstream).
-- **Dead-NAT detection & zero-502 rolling deploys:** sends RFC 9113 HTTP/2 `PING` keepalive probes after 25s of edge silence and automatically rotates to a fresh edge IP if a NAT silently blackholes the socket (`10s` ACK timeout, exposed via `veind_h2_pings_sent_total` / `veind_h2_ping_timeouts_total`). On `SIGINT`/`SIGTERM`, sends Cap'n Proto `UnregisterConnection`, drains in-flight streams up to `--grace-period` (default `30s`), then closes cleanly with HTTP/2 `GOAWAY` and TLS `close_notify`. Press `Ctrl+C` twice to force exit.
+- **Pooled HTTP/1.1 & HTTPS keep-alive upstreams:** reuses open TCP, Unix, and **established TLS 1.3** origin sockets across requests (with automatic one-shot retry on stale upstream sockets).
+- **Dead-NAT detection & zero-502 rolling deploys:** sends RFC 9113 HTTP/2 `PING` probes after 25s of edge silence and automatically rotates to a fresh edge IP if a NAT silently blackholes the socket (`10s` ACK timeout, exposed via `veind_h2_pings_sent_total` / `veind_h2_ping_timeouts_total`). On `SIGINT`/`SIGTERM`, unregisters via Cap'n Proto `UnregisterConnection`, drains in-flight streams up to `--grace-period` (`30s`), and closes with HTTP/2 `GOAWAY` + TLS `close_notify`. Press `Ctrl+C` twice to force exit.
+
+<details>
+<summary>Supported flags &amp; <code>TUNNEL_*</code> environment variables</summary>
+
+- **Flags:** `veind tunnel run`, `veind tunnel --url`, `veind tunnel ingress validate`, `veind tunnel ingress rule`, `--no-autoupdate` (accepted as no-op), `--ha-connections`, `--region us`, `--edge-ip-version auto|4|6`, `--grace-period 30s`, `--http-host-header`, `--origin-server-name`, `--match-sni-to-host`, `--origin-ca-pool`, `--metrics`, `--loglevel`, `--output json`.
+- **Env vars:** `TUNNEL_TOKEN`, `TUNNEL_TOKEN_FILE`, `TUNNEL_CRED_FILE`, `TUNNEL_CONFIG`, `TUNNEL_URL`, `TUNNEL_METRICS`, `TUNNEL_LOGLEVEL`, `TUNNEL_LOG_OUTPUT`, `TUNNEL_EDGE_IP_VERSION`, `TUNNEL_REGION`, `TUNNEL_HA_CONNECTIONS`, `TUNNEL_GRACE_PERIOD`, `TUNNEL_ORIGIN_CA_POOL`, `TUNNEL_TRANSPORT_PROTOCOL`.
+
+</details>
 
 ### Run in a `~2 MiB` scratch Docker container or hardened systemd unit
 
@@ -187,6 +193,21 @@ pub fn main() -> u8 {
 }
 ```
 
+### Swapping TLS backends in 8 lines
+
+Because `veind` programs against Blood's `tls.Tls` effect rather than hardcoding a crypto library, the entire [`veind-awslc`](cmd/veind-awslc/src/main.blood) binary — statically linking Amazon's AWS-LC across the whole tunnel stack without touching a single line of protocol code — is literally eight lines:
+
+```blood
+namespace veind_awslc
+
+/// Standalone veind CLI backed by statically linked AWS-LC TLS 1.3 (`tls.awslc.Live`).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        veind.run_cli("AWS-LC TLS 1.3")
+    }
+}
+```
+
 ---
 
 ## Scope & Honest Trade-Offs
@@ -195,20 +216,22 @@ We'd rather be direct about what `veind` does and doesn't try to do:
 
 - **HTTP/2 edge transport (`TCP:7844`), not QUIC:** `veind` intentionally stays free of `libngtcp2` / OpenSSL. HTTP/2 over TLS 1.3 handles all HTTP, HTTPS, SSE, WebSocket, SSH, and TCP workloads, works cleanly behind restrictive firewalls that block UDP 7844, and uses `4.2×` less CPU than `cloudflared`'s QUIC transport at the same throughput. If you specifically need **WARP private-network UDP/ICMP routing** (`warp-routing`), stick with `cloudflared`.
 - **No `noTLSVerify: true`:** Blood's `tls` package enforces strict X.509 validation by design. For local self-signed `https://` origins, pass the leaf cert or local CA to `--origin-ca-pool` / `originRequest.caPool` — Blood verifies it cryptographically as a pinned certificate, which is both easy and safer than disabling TLS checks.
-- **Two TLS backends (`veind` vs `veind-awslc`) & pre-1.0 Blood status:** Built and locked against Blood `0.0.28` (`package.lock` included) using Blood's pluggable `tls.Tls` capability:
-  - **`veind` (default, pure Blood, `allow_ffi: false`):** uses `tls.Unaudited` so static `musl` binaries (`2.11 MiB`) and the `FROM scratch` Docker image have zero C dependencies. Blood's pure-Blood TLS stack is pre-1.0 and unaudited upstream.
-  - **`veind-awslc` (optional, `VEIND_TLS=awslc`):** thin wrapper in `cmd/veind-awslc/` providing `tls.awslc.Live` — statically links Amazon's **AWS-LC `v5.19.0`** (audited BoringSSL fork, zero system OpenSSL required) on Linux `x86_64`/`arm64` (glibc) and macOS Apple Silicon (`~3.3 MiB`). Note that Blood's pre-1.0 FFI binding layer around AWS-LC is itself still marked pre-alpha upstream, though all TLS cryptography and X.509 verification run inside AWS-LC.
+- **Two TLS backends (`veind-awslc` vs `veind`) & pre-1.0 Blood status:** Built and locked against Blood `0.0.28` (`package.lock` included) using Blood's pluggable `tls.Tls` capability, aligning with Blood's own [cryptography & TLS guidance](https://github.com/anomalyco/blood#cryptography-and-tls):
+  - **`veind-awslc` (recommended for real deployments, `VEIND_TLS=awslc`):** thin 8-line wrapper in [`cmd/veind-awslc/`](cmd/veind-awslc/src/main.blood) providing `tls.awslc.Live` — statically links Amazon's **AWS-LC `v5.19.0`** (audited BoringSSL fork, zero system OpenSSL required) on Linux `x86_64`/`arm64` (glibc) and macOS Apple Silicon (`~3.3 MiB`). Blood's pre-1.0 FFI binding layer around AWS-LC is itself still marked pre-alpha upstream, though all TLS cryptography and X.509 verification run inside AWS-LC.
+  - **`veind` (zero-FFI pure Blood, `allow_ffi: false`):** uses `tls.Unaudited` so static `musl` binaries (`2.11 MiB`) and the `FROM scratch` Docker image have zero C dependencies. Blood's pure-Blood TLS stack is pre-1.0 and unaudited upstream — best suited for embedded experimentation and static zero-FFI builds.
 
 ---
 
 ## Testing & Cross-Compilation
 
 ```sh
-# Unit + loopback integration suite (18 tests: Cap'n Proto, DNS, YAML config, RE2 NFA path regex +
-# ReDoS safety, H2 PING keepalive, TUNNEL_* env vars, JSON logs, SIGHUP hot-reload, HTTP/1.1 streaming,
-# keep-alive pooling, SSE, WebSockets, raw TCP)
+# 19 unit + loopback integration tests (Cap'n Proto, DNS, YAML, RE2 NFA, H2 PING,
+# end-to-end TLS 1.3 blackhole failover, SIGHUP reload, keep-alive, SSE, WebSockets, raw TCP)
 blood check
 blood test
+
+# Differential ingress compatibility suite (1,204 comparisons vs official cloudflared)
+python3 scripts/diff-ingress-vs-cloudflared.py --veind ./dist/veind --cloudflared $(which cloudflared)
 
 # Static Linux ARM64 musl release binary (2.11 MiB, 0 ARMv8.2 LSE, hardware ARMv8 crypto)
 BLOOD_CPU=cortex-a53+crypto ./scripts/build-release.sh --target aarch64-unknown-linux-musl

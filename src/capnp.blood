@@ -707,3 +707,18 @@ pub fn encode_test_exception_return(answer_id: u32, reason: [u8], kind: u16, mut
     capnp_write_text(mut seg, exc + 1u64, reason)
     capnp_frame_single(seg, mut out)
 }
+
+pub fn encode_test_empty_return(answer_id: u32, mut out: std.bytes.Bytes) {
+    let seg = std.bytes.Bytes.with_capacity(64u64)
+    let _r = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let ret = capnp_alloc_words(mut seg, 3u64)
+    let payload = capnp_alloc_words(mut seg, 1u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 3u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, ret, 2u16, 1u16))
+    capnp_put_u32(mut seg, ret * 8u64, answer_id)
+    capnp_put_u16(mut seg, ret * 8u64 + 6u64, 0u16)
+    capnp_put_u64(mut seg, ret + 2u64, capnp_struct_ptr(ret + 2u64, payload, 0u16, 1u16))
+    capnp_frame_single(seg, mut out)
+}

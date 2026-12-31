@@ -1010,7 +1010,7 @@ test "sighup: local config.yml hot-reload updates active routes and preserves ac
 }
 
 test "regex: RE2 ingress path matching, character classes, quantifiers, ReDoS safety, and validation" {
-    // Exact reviewer compatibility test case: ^/items/[0-9]+$
+    // Exact reviewer compatibility test cases: ^/items/[0-9]+$ and POSIX ^/items/[[:digit:]]+$
     assert path_matches("^/items/[0-9]+$", "/items/42")
     assert path_matches("^/items/[0-9]+$", "/items/0")
     assert path_matches("^/items/[0-9]+$", "/items/99999")
@@ -1018,6 +1018,37 @@ test "regex: RE2 ingress path matching, character classes, quantifiers, ReDoS sa
     assert !path_matches("^/items/[0-9]+$", "/items/abc")
     assert !path_matches("^/items/[0-9]+$", "/items/42/edit")
     assert !path_matches("^/items/[0-9]+$", "/v1/items/42")
+
+    // POSIX character classes (all 14 RE2 ASCII classes + negated [:^name:] + (?i) folding)
+    assert path_matches("^/items/[[:digit:]]+$", "/items/42")
+    assert !path_matches("^/items/[[:digit:]]+$", "/items/abc")
+    assert path_matches("^/items/[[:^digit:]]+$", "/items/abc")
+    assert !path_matches("^/items/[[:^digit:]]+$", "/items/42")
+    assert path_matches("^/hex/[[:xdigit:]]{4,8}$", "/hex/deadBEEF")
+    assert !path_matches("^/hex/[[:xdigit:]]{4,8}$", "/hex/xyz1")
+    assert path_matches("^/alpha/[[:alpha:]]+$", "/alpha/HelloWorld")
+    assert !path_matches("^/alpha/[[:alpha:]]+$", "/alpha/Hello1")
+    assert path_matches("^/alnum/[[:alnum:]]+$", "/alnum/abc123")
+    assert path_matches("^/word/[[:word:]]+$", "/word/foo_bar_9")
+    assert path_matches("^/punct/[[:punct:]]+$", "/punct/!.-_~")
+    assert path_matches("(?i)^/ci/[[:lower:]]+$", "/ci/ABC")
+    assert !path_matches("(?i)^/ci/[[:^lower:]]+$", "/ci/A")
+    assert path_matches("(?i)^/ci/[[:^lower:]]+$", "/ci/123")
+    assert path_matches("^/lit/[[:]$", "/lit/:")
+
+    // Named capture groups, word boundaries, \Q...\E literal quoting, and flag persistence across |
+    assert path_matches("^/users/(?P<id>[0-9]+)/posts/(?P<slug>[a-z0-9-]+)$", "/users/42/posts/hello-world")
+    assert !path_matches("^/users/(?P<id>[0-9]+)/posts/(?P<slug>[a-z0-9-]+)$", "/users/abc/posts/hello")
+    assert path_matches("^/docs/\\bapi\\b", "/docs/api/v1")
+    assert !path_matches("^/docs/\\bapi\\b", "/docs/apiv1")
+    assert path_matches("^/docs/my\\Bapi\\Bv1$", "/docs/myapiv1")
+    assert !path_matches("^/docs/\\Bapi\\B", "/docs/api")
+    assert path_matches("^/esc/\\Q[a+b](c*)\\E$", "/esc/[a+b](c*)")
+    assert path_matches("^/esc/\\Qab\\E+$", "/esc/abbb")
+    assert !path_matches("^/esc/\\Qab\\E+$", "/esc/abab")
+    assert path_matches("^/(?i)foo|bar$", "/BAR")
+    assert !path_matches("^/((?i)foo)|bar$", "/BAR")
+    assert path_matches("^/noop/(?)ok$", "/noop/ok")
 
     // Cloudflare dashboard & unanchored RE2 patterns
     assert path_matches("^/v1(/.*)?$", "/v1")
@@ -1064,16 +1095,16 @@ test "regex: RE2 ingress path matching, character classes, quantifiers, ReDoS sa
     assert !redos_re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     assert redos_re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
 
-    // YAML ingress end-to-end with ^/items/[0-9]+$
+    // YAML ingress end-to-end with ^/items/[0-9]+$ (including ?query and #fragment stripping)
     let yaml_ok = "ingress:\n  - hostname: shop.example.com\n    path: ^/items/[0-9]+$\n    service: http://127.0.0.1:9000\n  - service: http_status:404\n"
     let parsed_ok = parse_yaml_config(yaml_ok)?
-    let .Some((idx_hit, r_hit)) = match_ingress_url(parsed_ok.ingress, "https://shop.example.com/items/42") else { assert false; return }
+    let .Some((idx_hit, r_hit)) = match_ingress_url(parsed_ok.ingress, "https://shop.example.com/items/42#top") else { assert false; return }
     assert idx_hit == 1u64
     assert r_hit.service == OriginService.Http { host: "127.0.0.1", port: 9000u16, is_https: false, base_path: "" }
     let .Some((idx_miss, _)) = match_ingress_url(parsed_ok.ingress, "https://shop.example.com/items/abc") else { assert false; return }
     assert idx_miss == 2u64
 
-    // Invalid regex patterns must fail cleanly during compilation and YAML validation.
+    // Invalid & unsupported RE2 patterns must fail closed during compilation and YAML validation.
     let bad1: Result<PathRegex, TunnelError> = try PathRegex.compile("[0-9")
     assert bad1 is .Err(_)
     let bad2: Result<PathRegex, TunnelError> = try PathRegex.compile("(abc")
@@ -1084,6 +1115,24 @@ test "regex: RE2 ingress path matching, character classes, quantifiers, ReDoS sa
     assert bad4 is .Err(_)
     let bad5: Result<PathRegex, TunnelError> = try PathRegex.compile("a{5,2}")
     assert bad5 is .Err(_)
+    let bad6: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/[[:bogus:]]+$")
+    assert bad6 is .Err(_)
+    let bad7: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/(?P<>a)$")
+    assert bad7 is .Err(_)
+    let bad8: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/\\Z")
+    assert bad8 is .Err(_)
+    let bad9: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/\\1")
+    assert bad9 is .Err(_)
+    let bad10: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/\\q")
+    assert bad10 is .Err(_)
+    let bad11: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/[\\b]")
+    assert bad11 is .Err(_)
+    let bad12: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/[\\Qa-z\\E]+$")
+    assert bad12 is .Err(_)
+    let bad13: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/a{2}{3}$")
+    assert bad13 is .Err(_)
+    let bad14: Result<PathRegex, TunnelError> = try PathRegex.compile("^/items/(?-)a$")
+    assert bad14 is .Err(_)
     let bad_yaml: Result<YamlTunnelConfig, TunnelError> = try parse_yaml_config(
         "ingress:\n  - hostname: shop.example.com\n    path: ^/items/[0-9+$\n    service: http://127.0.0.1:9000\n  - service: http_status:404\n",
     )
@@ -1129,4 +1178,543 @@ test "h2_ping: RFC 9113 PING frame round-trips cleanly through H2Conn with exact
     let at_ack: u64 = 0u64
     while at_ack < c_tx.len() { let _ = h2_srv.receive_stream(c_tx.view_of(), mut at_ack, mut s_tx)? }
     assert s_tx.len() == 0u64
+}
+
+// Test-only ECDSA P-256 CA + Leaf (CN=h2.cftunnel.com, SAN=DNS:h2.cftunnel.com, valid 2020..2075)
+// used strictly for offline loopback TLS 1.3 fault-injection tests.
+priv const TEST_EDGE_CA_PEM: str = "-----BEGIN CERTIFICATE-----\nMIIBZTCCAQqgAwIBAgICEAAwCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNdmVpbmQt\ndGVzdC1jYTAgFw0yMDAxMDEwMDAwMDBaGA8yMDc1MDEwMTAwMDAwMFowGDEWMBQG\nA1UEAwwNdmVpbmQtdGVzdC1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABAli\n7q3GRLEfOHlohcmX7w57/Du6vVRdWZ6iA/nfAXtV0DPjPFAT5HR/pvJSc22ElUi2\nGH6ABIqkHPheTNvdZsmjQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQD\nAgEGMB0GA1UdDgQWBBTKBddDMDHqMCDVqbslcMBp/hvw+DAKBggqhkjOPQQDAgNJ\nADBGAiEA30o2xmOaDwpKeXLiyt4dWOpZW+yEEUOnQnS+bmpQW6QCIQDNlD+43T85\nXE0vTuzEVEEU8hgiOXLru9DUlrHjOTxLUw==\n-----END CERTIFICATE-----\n"
+
+priv const TEST_EDGE_LEAF_PEM: str = "-----BEGIN CERTIFICATE-----\nMIIBtzCCAV2gAwIBAgICEAEwCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNdmVpbmQt\ndGVzdC1jYTAgFw0yMDAxMDEwMDAwMDBaGA8yMDc1MDEwMTAwMDAwMFowGjEYMBYG\nA1UEAwwPaDIuY2Z0dW5uZWwuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nP8dZKEmzrH44BiGi1bnE/q9DtrjbSKVTfw2mA3HnaIkQBAsYC+pDfy84jotBZgjZ\n+6ZEv4LTQBn8622XtIlLmKOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQE\nAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgg9oMi5jZnR1bm5l\nbC5jb20wHQYDVR0OBBYEFBLDhYs0UirOS7/8BvUKIWWw9ZolMB8GA1UdIwQYMBaA\nFMoF10MwMeowINWpuyVwwGn+G/D4MAoGCCqGSM49BAMCA0gAMEUCIQD2GAHk8TBA\n7CVecMxiVFd3HEovxiY6MQA+ywL7Ix/qQwIgPEmGZNj50fPH7yPA695gk7YbNUHk\nHx+OZS7OOJ5S8ok=\n-----END CERTIFICATE-----\n"
+
+priv const TEST_EDGE_KEY_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgJ4oGkL8+QQ++2Lg8\nvPz4pnnqqqIr7KEbTr/rM4ooffmhRANCAAQ/x1koSbOsfjgGIaLVucT+r0O2uNtI\npVN/DaYDcedoiRAECxgL6kN/LziOi0FmCNn7pkS/gtNAGfzrbZe0iUuY\n-----END PRIVATE KEY-----\n"
+
+priv fn mock_edge_contains_ping(buf: [u8]) -> bool {
+    if buf.len < 17u64 { return false }
+    let i: u64 = 0u64
+    while i + 17u64 <= buf.len {
+        if buf[i] == 0u8
+            && buf[i + 1u64] == 0u8
+            && buf[i + 2u64] == 8u8
+            && buf[i + 3u64] == 6u8
+            && buf[i + 4u64] == 0u8
+            && buf[i + 5u64] == 0u8
+            && buf[i + 6u64] == 0u8
+            && buf[i + 7u64] == 0u8
+            && buf[i + 8u64] == 0u8
+            && buf[i + 9u64] == 0x56u8
+            && buf[i + 10u64] == 0x45u8
+            && buf[i + 11u64] == 0x49u8
+            && buf[i + 12u64] == 0x4eu8
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mock_edge_accept(lfd: std.os.Fd, deadline_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+    let lp = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return .None }
+    defer { let _ = try std.sys.Poll.close(mut lp) }
+    let _ = try std.sys.Poll.register_fd(mut lp, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while std.sys.Clock.now() < deadline_ns {
+        match try std.sys.Net.accept_nonblocking(lfd) {
+            .Ok(cfd) => {
+                let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                return .Some(move cfd)
+            }
+            .Err(_) => ()
+        }
+        evs.clear()
+        let _ = try std.sys.Poll.wait(mut lp, mut evs, .Some(25_000_000u64))
+    }
+    .None
+}
+
+priv fn mock_edge_tls_handshake(
+    cfd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tls_srv: tls.Server,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Option<tls.Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+    let seed: [u8; 32] = [7u8; 32]
+    let conn = match try tls.Tls.accept(tls_srv, seed) {
+        .Ok(c) => c,
+        .Err(e) => { std.sys.Stdio.eprintln("MOCK HS accept err: ${e}"); return .None }
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while std.sys.Clock.now() < deadline_ns {
+        let step_res = match try tls_step_bytes(conn, mut rx, mut tx) {
+            .Ok(s) => s,
+            .Err(e) => { std.sys.Stdio.eprintln("MOCK HS step err: ${e}"); tls.Tls.close(move conn); return .None }
+        }
+        let _ = try flush_tls_tx(cfd, mut tx)
+        match step_res {
+            tls.Step.ServerEstablished { peer: _ } => return .Some(move conn),
+            tls.Step.Established { peer: _ } => { std.sys.Stdio.eprintln("MOCK HS unexpected client est"); tls.Tls.close(move conn); return .None }
+            tls.Step.NeedMore => {
+                evs.clear()
+                let _ = try std.sys.Poll.wait(mut poller, mut evs, .Some(25_000_000u64))
+                match try std.sys.Net.recv_upto(cfd, mut rx, 16_384u64) {
+                    .Ok(0u64) => { std.sys.Stdio.eprintln("MOCK HS peer EOF"); tls.Tls.close(move conn); return .None }
+                    _ => ()
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("MOCK HS timeout")
+    tls.Tls.close(move conn)
+    .None
+}
+
+priv fn mock_edge_pump_once(
+    cfd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    conn: tls.Conn,
+    mut rx: std.bytes.Bytes,
+    mut plain: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+) -> i8 needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    // Returns: 1 = decrypted data in plain, 0 = need more, -1 = closed/error.
+    let opened = match try tls_open_record_bytes(conn, mut rx, mut plain, mut tls_tx) {
+        .Ok(o) => o,
+        .Err(_) => return -1i8,
+    }
+    if tls_tx.len() > 0u64 { let _ = try flush_tls_tx(cfd, mut tls_tx) }
+    match opened {
+        tls.Opened.Data => return 1i8,
+        tls.Opened.Handled => return 0i8,
+        tls.Opened.PeerClosed => return -1i8,
+        tls.Opened.NeedMore => {
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let _ = try std.sys.Poll.wait(mut poller, mut evs, .Some(25_000_000u64))
+            match try std.sys.Net.recv_upto(cfd, mut rx, 16_384u64) {
+                .Ok(0u64) => return -1i8,
+                .Ok(_) => return 0i8,
+                .Err(e) => if e.kind is std.sys.IoKind.WouldBlock { return 0i8 } else { return -1i8 }
+            }
+        }
+    }
+}
+
+priv fn mock_edge_register(
+    cfd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    conn: tls.Conn,
+    mut h2_cli: http.H2Conn,
+    mut rx: std.bytes.Bytes,
+    mut plain: std.bytes.Bytes,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+    deadline_ns: u64,
+) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let ctrl_st = match try h2_cli.open_stream([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", "/"),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "h2.cftunnel.com"),
+        http.H2Field.new("cf-cloudflared-proxy-connection-upgrade", "control-stream"),
+    ], false, mut h2_tx) {
+        .Ok(id) => id,
+        .Err(_) => return .None,
+    }
+    let _ = seal_and_flush_h2(cfd, conn, mut h2_tx, mut tls_tx)
+
+    let ctrl_buf = std.bytes.Bytes.with_capacity(1_024u64)
+    let frames_seen: u64 = 0u64
+    let sent_reply = false
+    while std.sys.Clock.now() < deadline_ns {
+        if sent_reply {
+            let ha_now = std.sync.Shared.with(rt.atomics, { a =>
+                std.sync.Atomic.load(a.ha_connections, std.sync.Ordering.Acquire)
+            })
+            if ha_now >= 1u64 { return .Some(ctrl_st) }
+        }
+        let st = mock_edge_pump_once(cfd, mut poller, conn, mut rx, mut plain, mut tls_tx)
+        if st < 0i8 { return .None }
+        if st > 0i8 {
+            let at: u64 = 0u64
+            while at < plain.len() {
+                let ev_opt = match try h2_cli.receive_stream(plain.view_of(), mut at, mut h2_tx) {
+                    .Ok(v) => v,
+                    .Err(_) => return .None,
+                }
+                match ev_opt {
+                    .Some(http.H2StreamEvent.Data { stream, bytes, end_stream: _ }) => {
+                        if stream == ctrl_st && bytes.len() > 0u64 {
+                            ctrl_buf.push_bytes(bytes.view_of())
+                            loop {
+                                match try capnp_try_take_frame(mut ctrl_buf) {
+                                    .Ok(.Some(_)) => frames_seen += 1u64,
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            plain.clear()
+            if !sent_reply && frames_seen >= 2u64 {
+                sent_reply = true
+                let reply = std.bytes.Bytes.with_capacity(256u64)
+                let uuid: [u8; 16] = [1u8; 16]
+                encode_test_bootstrap_return(0u32, 77u32, mut reply)
+                encode_test_register_ok_return(1u32, uuid, b"tst01", false, mut reply)
+                let _ = try h2_cli.send_data(ctrl_st, reply.view_of(), false, mut h2_tx)
+            }
+            if h2_tx.len() > 0u64 {
+                let _ = seal_and_flush_h2(cfd, conn, mut h2_tx, mut tls_tx)
+            }
+        }
+    }
+    .None
+}
+
+priv fn mock_edge_get_body(
+    cfd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    conn: tls.Conn,
+    mut h2_cli: http.H2Conn,
+    mut rx: std.bytes.Bytes,
+    mut plain: std.bytes.Bytes,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    path: str,
+    deadline_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let req_st = match try h2_cli.open_stream([
+        http.H2Field.new(":method", "GET"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "app.example.com"),
+        http.H2Field.new("x-test", "recovery"),
+    ], true, mut h2_tx) {
+        .Ok(id) => id,
+        .Err(_) => return .None,
+    }
+    let _ = seal_and_flush_h2(cfd, conn, mut h2_tx, mut tls_tx)
+
+    let body = std.bytes.Bytes.with_capacity(128u64)
+    let done = false
+    while !done && std.sys.Clock.now() < deadline_ns {
+        let st = mock_edge_pump_once(cfd, mut poller, conn, mut rx, mut plain, mut tls_tx)
+        if st < 0i8 { return .None }
+        if st > 0i8 {
+            let at: u64 = 0u64
+            while at < plain.len() {
+                let ev_opt = match try h2_cli.receive_stream(plain.view_of(), mut at, mut h2_tx) {
+                    .Ok(v) => v,
+                    .Err(_) => return .None,
+                }
+                match ev_opt {
+                    .Some(http.H2StreamEvent.Data { stream, bytes, end_stream }) => {
+                        if stream == req_st {
+                            body.push_bytes(bytes.view_of())
+                            if end_stream { done = true }
+                        }
+                    }
+                    .Some(http.H2StreamEvent.Headers { stream, headers: _, end_stream }) => {
+                        if stream == req_st && end_stream { done = true }
+                    }
+                    _ => ()
+                }
+            }
+            plain.clear()
+            if h2_tx.len() > 0u64 {
+                let _ = seal_and_flush_h2(cfd, conn, mut h2_tx, mut tls_tx)
+            }
+        }
+    }
+    if !done { return .None }
+    match try std.bytes.to_str(body.view_of()) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv struct FaultTestFlags {
+    pub edge1_req_ok: std.sync.Atomic<u32>,
+    pub edge1_saw_ping: std.sync.Atomic<u32>,
+    pub edge1_closed: std.sync.Atomic<u32>,
+    pub edge2_ping_kept_alive: std.sync.Atomic<u32>,
+    pub edge2_req_ok: std.sync.Atomic<u32>,
+}
+
+priv fn run_mock_edge_server(
+    move fd1: std.os.Fd,
+    move fd2: std.os.Fd,
+    move rt_t: TunnelRuntime,
+    move fl: std.sync.Shared<FaultTestFlags>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    defer {
+        rt_t.request_shutdown()
+        rt_t.drop()
+        std.sys.Net.close_quiet(move fd1)
+        std.sys.Net.close_quiet(move fd2)
+        std.sync.Shared.release(move fl)
+    }
+    provide { tls.Unaudited } {
+        let leaf_b: [u8] = TEST_EDGE_LEAF_PEM
+        let key_b: [u8] = TEST_EDGE_KEY_PEM
+        let id = match try tls.ServerIdentity.from_pem(leaf_b, key_b, ["h2.cftunnel.com"]) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln("MOCK ERR from_pem: ${e}"); return }
+        }
+        let scfg = tls.ServerConfig { identities: [move id], fallback: .Some(0u64), alpn: [], suites: [], groups: [] }
+        let tls_srv = try { tls.Tls.open_server(move scfg)? } catch {
+            _ => { std.sys.Stdio.eprintln("MOCK ERR open_server"); return }
+        }
+        defer tls.Tls.close_server(move tls_srv)
+
+        let deadline = std.sys.Clock.now() + 8_000_000_000u64
+
+        // --- Phase 1: Edge 1 accepts, registers, serves 1 request, then silently blackholes ---
+        let .Some(cfd1) = mock_edge_accept(fd1, deadline) else { std.sys.Stdio.eprintln("MOCK ERR accept1"); return }
+        defer std.sys.Net.close_quiet(move cfd1)
+        let poller1 = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return }
+        defer { let _ = try std.sys.Poll.close(mut poller1) }
+        let _ = try std.sys.Poll.register_fd(mut poller1, cfd1.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+
+        let rx1 = std.bytes.Bytes.with_capacity(16_384u64)
+        let tx1 = std.bytes.Bytes.with_capacity(16_384u64)
+        let plain1 = std.bytes.Bytes.with_capacity(16_384u64)
+        let h2_tx1 = std.bytes.Bytes.with_capacity(16_384u64)
+        let .Some(conn1) = mock_edge_tls_handshake(cfd1, mut poller1, tls_srv, mut rx1, mut tx1, deadline) else { std.sys.Stdio.eprintln("MOCK ERR hs1"); return }
+        defer tls.Tls.close(move conn1)
+
+        let h2_cfg = http.H2Config { max_streams: 32u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let h2_cli1 = http.H2Conn.open(.Client, h2_cfg, mut h2_tx1)
+        let .Some(_ctrl1) = mock_edge_register(cfd1, mut poller1, conn1, mut h2_cli1, mut rx1, mut plain1, mut h2_tx1, mut tx1, rt_t, deadline) else { std.sys.Stdio.eprintln("MOCK ERR reg1"); return }
+
+        match mock_edge_get_body(cfd1, mut poller1, conn1, mut h2_cli1, mut rx1, mut plain1, mut h2_tx1, mut tx1, "/before-blackhole", deadline) {
+            .Some(b) => if b == "GET /before-blackhole recovery" {
+                std.sync.Shared.with(fl, { f => std.sync.Atomic.store(f.edge1_req_ok, 1u32, std.sync.Ordering.Release) })
+            }
+            .None => return,
+        }
+
+        // Inject silent NAT blackhole: decrypt & inspect incoming bytes (never reply or ACK PING!)
+        // until veind detects ping_timeout and closes Edge 1.
+        let bh_accum = std.bytes.Bytes.with_capacity(512u64)
+        while std.sys.Clock.now() < deadline {
+            let st = mock_edge_pump_once(cfd1, mut poller1, conn1, mut rx1, mut plain1, mut tx1)
+            if plain1.len() > 0u64 {
+                bh_accum.push_bytes(plain1.view_of())
+                plain1.clear()
+                if mock_edge_contains_ping(bh_accum.view_of()) {
+                    std.sync.Shared.with(fl, { f => std.sync.Atomic.store(f.edge1_saw_ping, 1u32, std.sync.Ordering.Release) })
+                }
+            }
+            if st < 0i8 {
+                std.sync.Shared.with(fl, { f => std.sync.Atomic.store(f.edge1_closed, 1u32, std.sync.Ordering.Release) })
+                break
+            }
+        }
+
+        // --- Phase 2: veind automatically rotates to Edge 2, keeps alive via PING ACK, and recovers traffic ---
+        let .Some(cfd2) = mock_edge_accept(fd2, deadline) else { return }
+        defer std.sys.Net.close_quiet(move cfd2)
+        let poller2 = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return }
+        defer { let _ = try std.sys.Poll.close(mut poller2) }
+        let _ = try std.sys.Poll.register_fd(mut poller2, cfd2.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+
+        let rx2 = std.bytes.Bytes.with_capacity(16_384u64)
+        let tx2 = std.bytes.Bytes.with_capacity(16_384u64)
+        let plain2 = std.bytes.Bytes.with_capacity(16_384u64)
+        let h2_tx2 = std.bytes.Bytes.with_capacity(16_384u64)
+        let .Some(conn2) = mock_edge_tls_handshake(cfd2, mut poller2, tls_srv, mut rx2, mut tx2, deadline) else { return }
+        defer tls.Tls.close(move conn2)
+
+        let h2_cli2 = http.H2Conn.open(.Client, h2_cfg, mut h2_tx2)
+        let .Some(ctrl2) = mock_edge_register(cfd2, mut poller2, conn2, mut h2_cli2, mut rx2, mut plain2, mut h2_tx2, mut tx2, rt_t, deadline) else { return }
+
+        // Stay idle past ping_idle_ms (150ms) so Edge 2 receives veind's PING and ACKs it automatically.
+        let ping_wait_until = std.sys.Clock.now() + 300_000_000u64
+        while std.sys.Clock.now() < ping_wait_until && std.sys.Clock.now() < deadline {
+            let st = mock_edge_pump_once(cfd2, mut poller2, conn2, mut rx2, mut plain2, mut tx2)
+            if st < 0i8 { return }
+            if st > 0i8 {
+                let at: u64 = 0u64
+                while at < plain2.len() {
+                    let _ = try h2_cli2.receive_stream(plain2.view_of(), mut at, mut h2_tx2)
+                }
+                plain2.clear()
+                if h2_tx2.len() > 0u64 {
+                    let _ = seal_and_flush_h2(cfd2, conn2, mut h2_tx2, mut tx2)
+                }
+            }
+            let pings_now = std.sync.Shared.with(rt_t.atomics, { a =>
+                std.sync.Atomic.load(a.h2_pings_sent_total, std.sync.Ordering.Acquire)
+            })
+            if pings_now >= 2u64 {
+                std.sync.Shared.with(fl, { f => std.sync.Atomic.store(f.edge2_ping_kept_alive, 1u32, std.sync.Ordering.Release) })
+            }
+        }
+
+        // Serve post-recovery request on Edge 2!
+        match mock_edge_get_body(cfd2, mut poller2, conn2, mut h2_cli2, mut rx2, mut plain2, mut h2_tx2, mut tx2, "/after-recovery", deadline) {
+            .Some(b) => if b == "GET /after-recovery recovery" {
+                std.sync.Shared.with(fl, { f => std.sync.Atomic.store(f.edge2_req_ok, 1u32, std.sync.Ordering.Release) })
+            }
+            .None => return,
+        }
+
+        // Trigger graceful shutdown and ACK veind's UnregisterConnection RPC.
+        rt_t.request_shutdown()
+        let unreg_dl = std.sys.Clock.now() + 1_000_000_000u64
+        let unreg_buf = std.bytes.Bytes.with_capacity(256u64)
+        let unreg_acked = false
+        while std.sys.Clock.now() < unreg_dl {
+            let st = mock_edge_pump_once(cfd2, mut poller2, conn2, mut rx2, mut plain2, mut tx2)
+            if st < 0i8 { break }
+            if st > 0i8 {
+                let at: u64 = 0u64
+                while at < plain2.len() {
+                    match try h2_cli2.receive_stream(plain2.view_of(), mut at, mut h2_tx2) {
+                        .Ok(.Some(http.H2StreamEvent.Data { stream, bytes, end_stream: _ })) => {
+                            if stream == ctrl2 && bytes.len() > 0u64 {
+                                unreg_buf.push_bytes(bytes.view_of())
+                                if !unreg_acked {
+                                    match try capnp_try_take_frame(mut unreg_buf) {
+                                        .Ok(.Some(_)) => {
+                                            unreg_acked = true
+                                            let emp = std.bytes.Bytes.with_capacity(64u64)
+                                            encode_test_empty_return(2u32, mut emp)
+                                            let _ = try h2_cli2.send_data(ctrl2, emp.view_of(), false, mut h2_tx2)
+                                        }
+                                        _ => ()
+                                    }
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                plain2.clear()
+                if h2_tx2.len() > 0u64 {
+                    let _ = seal_and_flush_h2(cfd2, conn2, mut h2_tx2, mut tx2)
+                }
+            }
+        }
+    }
+}
+
+test "fault injection: silent blackhole triggers H2 PING timeout, edge rotation, and full traffic recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.sys.Threads.Live, tls.Unaudited, EchoHandler } {
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        let p1 = try { std.sys.Net.local_port(l1)? } catch {
+            e => { std.sys.Net.close_quiet(move l1); fail e }
+        }
+        let l2 = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })? } catch {
+            e => { std.sys.Net.close_quiet(move l1); fail e }
+        }
+        let p2 = try { std.sys.Net.local_port(l2)? } catch {
+            e => { std.sys.Net.close_quiet(move l1); std.sys.Net.close_quiet(move l2); fail e }
+        }
+
+        let secret_vec: Vec<u8> = []
+        secret_vec.push_bytes(b"fault-injection-test-secret-0123")
+        let creds = TunnelCredentials {
+            account_tag: "acct-fault-test",
+            tunnel_id_str: "01234567-89ab-cdef-0123-456789abcdef",
+            tunnel_id: [1u8; 16],
+            tunnel_secret: secret_vec,
+            endpoint: "",
+        }
+        let cfg = TunnelConfig.for_handler(move creds)
+        cfg.ha_connections = 1u8
+        cfg.quiet = true
+        cfg.grace_period_ms = 500u64
+        cfg.ping_idle_ms = 150u64
+        cfg.ping_timeout_ms = 200u64
+        cfg.edge_ca_pem = TEST_EDGE_CA_PEM
+        cfg.edge_sni = "h2.cftunnel.com"
+        cfg.edge_override = .Some(EdgePool {
+            region1: [
+                EdgeTarget { ip: "127.0.0.1", port: p1, zone: 1u8 },
+                EdgeTarget { ip: "127.0.0.1", port: p2, zone: 1u8 },
+            ],
+            region2: [],
+        })
+
+        let rt = TunnelRuntime.new_configured(
+            IngressConfig { version: 0u64, rules: [] },
+            DispatchMode.InProcessHandler,
+            "",
+            true,
+            LogLevel.Silent,
+            false,
+            false,
+            "",
+            500u64,
+            std.sys.Clock.now(),
+        )
+        rt.ping_idle_ms = 150u64
+        rt.ping_timeout_ms = 200u64
+
+        let flags = std.sync.Shared.new(FaultTestFlags {
+            edge1_req_ok: std.sync.Atomic.new(0u32),
+            edge1_saw_ping: std.sync.Atomic.new(0u32),
+            edge1_closed: std.sync.Atomic.new(0u32),
+            edge2_ping_kept_alive: std.sync.Atomic.new(0u32),
+            edge2_req_ok: std.sync.Atomic.new(0u32),
+        })
+
+        let edge_arg = (move l1, move l2, rt.share(), std.sync.Shared.share(flags))
+        let edge_thread = match std.sys.Thread.spawn(move edge_arg, std.sys.Thread.Options { name: .Some("mock-cf-edge") }, { move arg =>
+            let (fd1, fd2, rt_t, fl) = move arg
+            run_mock_edge_server(move fd1, move fd2, move rt_t, move fl)
+        }) {
+            .Ok(h) => h,
+            .Err(e) => {
+                let (fd1, fd2, rt_t, fl) = move e.arg
+                rt_t.drop()
+                std.sys.Net.close_quiet(move fd1)
+                std.sys.Net.close_quiet(move fd2)
+                std.sync.Shared.release(move fl)
+                assert false
+                return
+            }
+        }
+
+        // Run the REAL veind tunnel supervisor on this thread until mock-edge completes recovery & shuts down.
+        run_tunnel_with_runtime(move cfg, rt)
+        std.sys.Thread.join(move edge_thread)
+
+        let (e1_req, e1_ping, e1_closed, e2_ka, e2_req) = std.sync.Shared.with(flags, { f =>
+            (
+                std.sync.Atomic.load(f.edge1_req_ok, std.sync.Ordering.Acquire),
+                std.sync.Atomic.load(f.edge1_saw_ping, std.sync.Ordering.Acquire),
+                std.sync.Atomic.load(f.edge1_closed, std.sync.Ordering.Acquire),
+                std.sync.Atomic.load(f.edge2_ping_kept_alive, std.sync.Ordering.Acquire),
+                std.sync.Atomic.load(f.edge2_req_ok, std.sync.Ordering.Acquire),
+            )
+        })
+        let metrics_txt = render_prometheus_metrics(rt)
+        let pings_sent = std.sync.Shared.with(rt.atomics, { a => std.sync.Atomic.load(a.h2_pings_sent_total, std.sync.Ordering.Acquire) })
+        let ping_timeouts = std.sync.Shared.with(rt.atomics, { a => std.sync.Atomic.load(a.h2_ping_timeouts_total, std.sync.Ordering.Acquire) })
+        let reqs_total = std.sync.Shared.with(rt.atomics, { a => std.sync.Atomic.load(a.requests_total, std.sync.Ordering.Acquire) })
+
+        std.sync.Shared.release(move flags)
+        rt.drop()
+
+        if e1_req != 1u32 || e1_ping != 1u32 || e1_closed != 1u32 || e2_ka != 1u32 || e2_req != 1u32 {
+            std.sys.Stdio.eprintln("DEBUG fault test: e1_req=${e1_req} e1_ping=${e1_ping} e1_closed=${e1_closed} e2_ka=${e2_ka} e2_req=${e2_req} pings=${pings_sent} timeouts=${ping_timeouts} reqs=${reqs_total}\n${metrics_txt}")
+        }
+        assert e1_req == 1u32
+        assert e1_ping == 1u32
+        assert e1_closed == 1u32
+        assert e2_ka == 1u32
+        assert e2_req == 1u32
+        assert pings_sent >= 2u64
+        assert ping_timeouts == 1u64
+        assert reqs_total == 2u64
+        assert metrics_txt.contains("veind_h2_ping_timeouts_total 1")
+    }
 }

@@ -602,8 +602,10 @@ priv fn check_h2_ping_keepalive(
     if !cs.registered || cs.unreg_sent || rt.is_shutdown() {
         return true
     }
+    let ping_idle_ns = if rt.ping_idle_ms > 0u64 { rt.ping_idle_ms * 1_000_000u64 } else { H2_PING_IDLE_NS }
+    let ping_timeout_ns = if rt.ping_timeout_ms > 0u64 { rt.ping_timeout_ms * 1_000_000u64 } else { H2_PING_TIMEOUT_NS }
     if cs.ping_sent_ns != 0u64 {
-        if now_ns >= cs.ping_sent_ns && now_ns - cs.ping_sent_ns >= H2_PING_TIMEOUT_NS {
+        if now_ns >= cs.ping_sent_ns && now_ns - cs.ping_sent_ns >= ping_timeout_ns {
             std.sync.Shared.with(rt.atomics, { a =>
                 let _ = std.sync.Atomic.fetch_add(a.h2_ping_timeouts_total, 1u64, std.sync.Ordering.Relaxed)
             })
@@ -613,7 +615,7 @@ priv fn check_h2_ping_keepalive(
         }
         return true
     }
-    if now_ns >= cs.last_edge_rx_ns && now_ns - cs.last_edge_rx_ns >= H2_PING_IDLE_NS {
+    if now_ns >= cs.last_edge_rx_ns && now_ns - cs.last_edge_rx_ns >= ping_idle_ns {
         cs.ping_seq += 1u64
         encode_h2_ping_frame(cs.ping_seq, mut h2_tx)
         let ferr = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
@@ -789,7 +791,8 @@ pub fn run_single_tunnel_session(
                 if !check_shutdown_unregister(rt, fd, conn, mut h2, mut h2_tx, mut tls_tx, upstreams.len(), mut cs) { break }
                 if !check_h2_ping_keepalive(rt, fd, conn, mut h2_tx, mut tls_tx, std.sys.Clock.now(), mut cs) { break }
                 poll_evs.clear()
-                let timeout_ns: u64 = if upstreams.len() > 0u64 || cs.unreg_sent { 100_000_000u64 } else { 500_000_000u64 }
+                let base_poll_ns: u64 = if upstreams.len() > 0u64 || cs.unreg_sent { 100_000_000u64 } else { 500_000_000u64 }
+                let timeout_ns: u64 = if rt.ping_idle_ms > 0u64 && rt.ping_idle_ms < 1_000u64 { 25_000_000u64 } else { base_poll_ns }
                 let n_ev = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(timeout_ns))? } catch {
                     e => { cs.disconnect_reason = "poll_wait:${e}"; break }
                 }

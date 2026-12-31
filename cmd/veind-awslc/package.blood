@@ -5,7 +5,7 @@
 /// `macos-arm64`; no system OpenSSL required).
 Package {
     name: "veind_awslc"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "veind_awslc.main"
     src: "src"
     caps: [.Stdio, .Fs, .Net, .Clock, .Random, .Env, .Process, .Scheduler]
