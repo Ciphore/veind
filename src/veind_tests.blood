@@ -1008,3 +1008,125 @@ test "sighup: local config.yml hot-reload updates active routes and preserves ac
         assert metrics_txt.contains("veind_config_reloads_total 1")
     }
 }
+
+test "regex: RE2 ingress path matching, character classes, quantifiers, ReDoS safety, and validation" {
+    // Exact reviewer compatibility test case: ^/items/[0-9]+$
+    assert path_matches("^/items/[0-9]+$", "/items/42")
+    assert path_matches("^/items/[0-9]+$", "/items/0")
+    assert path_matches("^/items/[0-9]+$", "/items/99999")
+    assert !path_matches("^/items/[0-9]+$", "/items/")
+    assert !path_matches("^/items/[0-9]+$", "/items/abc")
+    assert !path_matches("^/items/[0-9]+$", "/items/42/edit")
+    assert !path_matches("^/items/[0-9]+$", "/v1/items/42")
+
+    // Cloudflare dashboard & unanchored RE2 patterns
+    assert path_matches("^/v1(/.*)?$", "/v1")
+    assert path_matches("^/v1(/.*)?$", "/v1/")
+    assert path_matches("^/v1(/.*)?$", "/v1/users/123")
+    assert !path_matches("^/v1(/.*)?$", "/v10")
+    assert !path_matches("^/v1(/.*)?$", "/api/v1")
+    assert path_matches("/api", "/api/users")
+    assert path_matches("/api", "/v1/api/users")
+    assert !path_matches("/api", "/home")
+
+    // Alternations, optional groups after alternations, negated classes, shorthands, counted repeats
+    assert path_matches("^/(api|graphql)/v[12]/[a-z0-9_-]{2,8}$", "/api/v2/my_it-1")
+    assert path_matches("^/(api|graphql)/v[12]/[a-z0-9_-]{2,8}$", "/graphql/v1/ab")
+    assert !path_matches("^/(api|graphql)/v[12]/[a-z0-9_-]{2,8}$", "/api/v2/my_item-1") // 9 chars > 8
+    assert !path_matches("^/(api|graphql)/v[12]/[a-z0-9_-]{2,8}$", "/api/v3/my_it-1")
+    assert !path_matches("^/(api|graphql)/v[12]/[a-z0-9_-]{2,8}$", "/api/v2/a")
+    assert !path_matches("^/(api|graphql)/v[12]/[a-z0-9_-]{2,8}$", "/api/v2/123456789")
+
+    assert path_matches("^/(foo|bar)(/baz)?$", "/foo")
+    assert path_matches("^/(foo|bar)(/baz)?$", "/foo/baz")
+    assert path_matches("^/(foo|bar)(/baz)?$", "/bar")
+    assert path_matches("^/(foo|bar)(/baz)?$", "/bar/baz")
+    assert !path_matches("^/(foo|bar)(/baz)?$", "/foo/qux")
+
+    assert path_matches("^/users/[^/]+/profile$", "/users/alice-42/profile")
+    assert !path_matches("^/users/[^/]+/profile$", "/users/alice/bob/profile")
+    assert path_matches("^/orders/\\d{4}-\\w+\\.(json|xml)$", "/orders/2026-abc_1.json")
+    assert !path_matches("^/orders/\\d{4}-\\w+\\.(json|xml)$", "/orders/202-abc.json")
+    assert !path_matches("^/orders/\\d{4}-\\w+\\.(json|xml)$", "/orders/2026-abcXjson")
+
+    // Inline case-insensitive flags & non-capturing groups
+    assert path_matches("(?i)^/healthz$", "/HEALTHZ")
+    assert path_matches("(?i)^/healthz$", "/Healthz")
+    assert path_matches("^/(?:v1|v2|v3)/ping$", "/v2/ping")
+    assert path_matches("^/a{2,}b?$", "/aa")
+    assert path_matches("^/a{2,}b?$", "/aaaaab")
+    assert !path_matches("^/a{2,}b?$", "/a")
+    assert path_matches("^$", "")
+    assert !path_matches("^$", "/")
+
+    // ReDoS safety: pathological exponential-backtracking pattern must finish in linear time!
+    let redos_re = PathRegex.compile("^(a+)+b$")?
+    assert !redos_re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert redos_re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+
+    // YAML ingress end-to-end with ^/items/[0-9]+$
+    let yaml_ok = "ingress:\n  - hostname: shop.example.com\n    path: ^/items/[0-9]+$\n    service: http://127.0.0.1:9000\n  - service: http_status:404\n"
+    let parsed_ok = parse_yaml_config(yaml_ok)?
+    let .Some((idx_hit, r_hit)) = match_ingress_url(parsed_ok.ingress, "https://shop.example.com/items/42") else { assert false; return }
+    assert idx_hit == 1u64
+    assert r_hit.service == OriginService.Http { host: "127.0.0.1", port: 9000u16, is_https: false, base_path: "" }
+    let .Some((idx_miss, _)) = match_ingress_url(parsed_ok.ingress, "https://shop.example.com/items/abc") else { assert false; return }
+    assert idx_miss == 2u64
+
+    // Invalid regex patterns must fail cleanly during compilation and YAML validation.
+    let bad1: Result<PathRegex, TunnelError> = try PathRegex.compile("[0-9")
+    assert bad1 is .Err(_)
+    let bad2: Result<PathRegex, TunnelError> = try PathRegex.compile("(abc")
+    assert bad2 is .Err(_)
+    let bad3: Result<PathRegex, TunnelError> = try PathRegex.compile("*invalid")
+    assert bad3 is .Err(_)
+    let bad4: Result<PathRegex, TunnelError> = try PathRegex.compile("[z-a]")
+    assert bad4 is .Err(_)
+    let bad5: Result<PathRegex, TunnelError> = try PathRegex.compile("a{5,2}")
+    assert bad5 is .Err(_)
+    let bad_yaml: Result<YamlTunnelConfig, TunnelError> = try parse_yaml_config(
+        "ingress:\n  - hostname: shop.example.com\n    path: ^/items/[0-9+$\n    service: http://127.0.0.1:9000\n  - service: http_status:404\n",
+    )
+    assert bad_yaml is .Err(_)
+}
+
+test "h2_ping: RFC 9113 PING frame round-trips cleanly through H2Conn with exact ACK echo" {
+    let cfg_s = http.H2Config { max_streams: 16u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+    let cfg_c = http.H2Config { max_streams: 16u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+    let s_tx = std.bytes.Bytes.new()
+    let c_tx = std.bytes.Bytes.new()
+    let h2_srv = http.H2Conn.open(.Server, cfg_s, mut s_tx)
+    let h2_cli = http.H2Conn.open(.Client, cfg_c, mut c_tx)
+
+    // Complete initial HTTP/2 preface + SETTINGS exchange.
+    let at_c: u64 = 0u64
+    while at_c < c_tx.len() { let _ = h2_srv.receive_stream(c_tx.view_of(), mut at_c, mut s_tx)? }
+    c_tx.clear()
+    let at_s: u64 = 0u64
+    while at_s < s_tx.len() { let _ = h2_cli.receive_stream(s_tx.view_of(), mut at_s, mut c_tx)? }
+    s_tx.clear()
+    let at_c2: u64 = 0u64
+    while at_c2 < c_tx.len() { let _ = h2_srv.receive_stream(c_tx.view_of(), mut at_c2, mut s_tx)? }
+    c_tx.clear()
+    s_tx.clear()
+
+    // Server (veind) emits a 17-byte keepalive PING frame; peer (Cloudflare Edge) must ACK with identical payload.
+    encode_h2_ping_frame(42u64, mut s_tx)
+    assert s_tx.len() == 17u64
+    let pv = s_tx.view_of()
+    assert pv[2] == 8u8 && pv[3] == 6u8 && pv[4] == 0u8
+    assert pv[9] == 0x56u8 && pv[10] == 0x45u8 && pv[11] == 0x49u8 && pv[12] == 0x4eu8 && pv[16] == 42u8
+
+    let at_p: u64 = 0u64
+    while at_p < s_tx.len() { let _ = h2_cli.receive_stream(s_tx.view_of(), mut at_p, mut c_tx)? }
+    assert c_tx.len() == 17u64
+    let av = c_tx.view_of()
+    assert av[2] == 8u8 && av[3] == 6u8 && av[4] == 1u8 // PING with ACK flag set
+    assert av[9] == 0x56u8 && av[10] == 0x45u8 && av[11] == 0x49u8 && av[12] == 0x4eu8 && av[16] == 42u8
+
+    // Feed PING ACK back into server (veind): must accept cleanly with zero outbound frames or errors.
+    s_tx.clear()
+    let at_ack: u64 = 0u64
+    while at_ack < c_tx.len() { let _ = h2_srv.receive_stream(c_tx.view_of(), mut at_ack, mut s_tx)? }
+    assert s_tx.len() == 0u64
+}

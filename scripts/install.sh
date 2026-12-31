@@ -6,19 +6,36 @@ set -eu
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Ciphore/veind/main/scripts/install.sh | sh
-#   VEIND_VERSION=v0.1.0 VEIND_INSTALL_DIR=$HOME/bin sh install.sh
+#   curl -fsSL https://raw.githubusercontent.com/Ciphore/veind/main/scripts/install.sh | VEIND_TLS=awslc sh
+#   VEIND_VERSION=v0.2.0 VEIND_INSTALL_DIR=$HOME/bin sh install.sh
 
 REPO="${VEIND_REPO:-Ciphore/veind}"
 VERSION="${VEIND_VERSION:-latest}"
+TLS_BACKEND="${VEIND_TLS:-pure}"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
+case "${TLS_BACKEND}" in
+  pure|blood|"")
+    BIN_PREFIX="veind"
+    LINUX_LIBC="musl"
+    ;;
+  awslc|aws-lc)
+    BIN_PREFIX="veind-awslc"
+    LINUX_LIBC="gnu"
+    ;;
+  *)
+    echo "veind install: unknown VEIND_TLS='${TLS_BACKEND}' (use 'pure' or 'awslc')" >&2
+    exit 1
+    ;;
+esac
+
 case "${OS}" in
   Linux)
     case "${ARCH}" in
-      x86_64|amd64)   TARGET="x86_64-unknown-linux-musl" ;;
-      aarch64|arm64)  TARGET="aarch64-unknown-linux-musl" ;;
+      x86_64|amd64)   TARGET="x86_64-unknown-linux-${LINUX_LIBC}" ;;
+      aarch64|arm64)  TARGET="aarch64-unknown-linux-${LINUX_LIBC}" ;;
       *) echo "veind install: unsupported Linux architecture: ${ARCH}" >&2; exit 1 ;;
     esac
     ;;
@@ -40,7 +57,7 @@ else
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
-ARCHIVE="veind-${TARGET}.tar.gz"
+ARCHIVE="${BIN_PREFIX}-${TARGET}.tar.gz"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
 
@@ -82,7 +99,7 @@ else
 fi
 
 mkdir -p "${INSTALL_DIR}"
-install -m 0755 "${TMP_DIR}/veind" "${INSTALL_DIR}/veind"
+install -m 0755 "${TMP_DIR}/${BIN_PREFIX}" "${INSTALL_DIR}/veind"
 
 echo "Installed to ${INSTALL_DIR}/veind"
 "${INSTALL_DIR}/veind" version

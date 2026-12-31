@@ -276,7 +276,7 @@ pub fn create_quick_tunnel(ca_pem_path: str) -> QuickTunnel needs { std.sys.Fs, 
         }
     }
 
-    let req_txt = "POST /tunnel HTTP/1.1\r\nHost: api.trycloudflare.com\r\nUser-Agent: veind/0.1.0\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let req_txt = "POST /tunnel HTTP/1.1\r\nHost: api.trycloudflare.com\r\nUser-Agent: veind/${VEIND_VERSION}\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     let req_bytes: [u8] = req_txt
     try {
         tls_seal_bytes(conn, req_bytes, mut tx)?
@@ -306,11 +306,20 @@ pub fn create_quick_tunnel(ca_pem_path: str) -> QuickTunnel needs { std.sys.Fs, 
             tls.Opened.Handled => continue,
             tls.Opened.PeerClosed => break,
             tls.Opened.NeedMore => {
+                let now_ns = std.sys.Clock.now()
+                if now_ns >= deadline_ns { break }
+                let rem_ns = deadline_ns - now_ns
+                let wait_ns = if rem_ns > 5_000_000_000u64 { 5_000_000_000u64 } else { rem_ns }
                 evs.clear()
-                let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(5_000_000_000u64))? } catch { _ => break }
-                if n_ev == 0u64 { break }
-                let n = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch { _ => break }
-                if n == 0u64 { break }
+                let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(wait_ns))? } catch { _ => break }
+                if n_ev == 0u64 { continue }
+                match try std.sys.Net.recv_upto(fd, mut rx, 16_384u64) {
+                    .Ok(n) => { if n == 0u64 { break } }
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.WouldBlock { continue }
+                        break
+                    }
+                }
                 continue
             }
         }

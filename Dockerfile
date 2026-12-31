@@ -40,9 +40,10 @@ ENV PATH="/opt/blood:${PATH}"
 ENV BLOOD_CC="/usr/local/bin/musl-clang"
 ENV BLOOD_MUSL_SYSROOT="/opt/musl-sysroot"
 WORKDIR /src
-COPY package.blood package.lock ./
+COPY workspace.blood package.blood package.lock ./
 COPY src ./src
-RUN blood build --release --opt 3 --lto full --target "$(cat /tmp/musl-target)" -o /out/veind \
+COPY cmd ./cmd
+RUN blood build veind.main --release --opt 3 --lto full --target "$(cat /tmp/musl-target)" -o /out/veind \
     && llvm-strip /out/veind
 
 FROM scratch AS from-source

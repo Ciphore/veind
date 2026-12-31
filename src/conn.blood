@@ -11,6 +11,24 @@ priv const Q_UNREGISTER: u32 = 2u32
 priv const CONN_BUF_CAP: u64 = 65_536u64
 priv const COALESCE_BYTES: u64 = 16_384u64
 priv const MAX_BUFFERED_BODY: u64 = 16_777_216u64
+priv const H2_PING_IDLE_NS: u64 = 25_000_000_000u64
+priv const H2_PING_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+/// Encodes a 17-byte RFC 9113 HTTP/2 PING frame (stream 0, flags 0, 8-byte opaque payload).
+pub fn encode_h2_ping_frame(seq: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(8u8)   // payload length = 8
+    out.push_byte(6u8)   // frame type = PING (0x06)
+    out.push_byte(0u8)   // flags = 0 (not ACK)
+    out.push_u32_be(0u32) // stream identifier = 0
+    // 8-byte opaque payload: "VEIN" + 32-bit sequence number
+    out.push_byte(0x56u8)
+    out.push_byte(0x45u8)
+    out.push_byte(0x49u8)
+    out.push_byte(0x4eu8)
+    out.push_u32_be((seq & 0xffff_ffffu64).to_u32())
+}
 
 priv struct BufferedStream {
     pub id: u32,
@@ -29,6 +47,9 @@ priv struct ConnState {
     pub unreg_acked: bool,
     pub unreg_deadline_ns: u64,
     pub drain_deadline_ns: u64,
+    pub last_edge_rx_ns: u64,
+    pub ping_sent_ns: u64,
+    pub ping_seq: u64,
     pub buffered: Vec<BufferedStream>,
     pub running: bool,
     pub disconnect_reason: str,
@@ -569,6 +590,45 @@ priv fn check_shutdown_unregister(
     true
 }
 
+priv fn check_h2_ping_keepalive(
+    rt: TunnelRuntime,
+    fd: std.os.Fd,
+    conn: tls.Conn,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    now_ns: u64,
+    mut cs: ConnState,
+) -> bool needs { std.sys.Net, tls.Tls } {
+    if !cs.registered || cs.unreg_sent || rt.is_shutdown() {
+        return true
+    }
+    if cs.ping_sent_ns != 0u64 {
+        if now_ns >= cs.ping_sent_ns && now_ns - cs.ping_sent_ns >= H2_PING_TIMEOUT_NS {
+            std.sync.Shared.with(rt.atomics, { a =>
+                let _ = std.sync.Atomic.fetch_add(a.h2_ping_timeouts_total, 1u64, std.sync.Ordering.Relaxed)
+            })
+            cs.rotate_ip = true
+            cs.disconnect_reason = "ping_timeout"
+            return false
+        }
+        return true
+    }
+    if now_ns >= cs.last_edge_rx_ns && now_ns - cs.last_edge_rx_ns >= H2_PING_IDLE_NS {
+        cs.ping_seq += 1u64
+        encode_h2_ping_frame(cs.ping_seq, mut h2_tx)
+        let ferr = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            cs.disconnect_reason = ferr
+            return false
+        }
+        cs.ping_sent_ns = now_ns
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.h2_pings_sent_total, 1u64, std.sync.Ordering.Relaxed)
+        })
+    }
+    true
+}
+
 /// Runs one TLS 1.3 + HTTP/2 edge session until disconnect or graceful shutdown.
 pub fn run_single_tunnel_session(
     rt: TunnelRuntime,
@@ -666,6 +726,7 @@ pub fn run_single_tunnel_session(
         return (false, false)
     }
 
+    let session_start_ns = std.sys.Clock.now()
     let cs = ConnState {
         ctrl_stream: 0u32,
         ctrl_rx: std.bytes.Bytes.with_capacity(2_048u64),
@@ -676,12 +737,14 @@ pub fn run_single_tunnel_session(
         unreg_acked: false,
         unreg_deadline_ns: 0u64,
         drain_deadline_ns: 0u64,
+        last_edge_rx_ns: session_start_ns,
+        ping_sent_ns: 0u64,
+        ping_seq: 0u64,
         buffered: [],
         running: true,
         disconnect_reason: "",
     }
     let upstreams = UpstreamPool.new()
-    let session_start_ns = std.sys.Clock.now()
 
     defer {
         UpstreamPool.close_all(move upstreams, mut poller, rt)
@@ -711,6 +774,8 @@ pub fn run_single_tunnel_session(
         }
         match opened {
             tls.Opened.Data => {
+                cs.last_edge_rx_ns = std.sys.Clock.now()
+                cs.ping_sent_ns = 0u64
                 process_plain_h2(rt, creds, edge, conn_index, client_id, num_prev_attempts, fd, mut poller, conn, mut h2, mut plain, mut h2_tx, mut tls_tx, mut upstreams, mut cs)
                 continue
             }
@@ -722,6 +787,7 @@ pub fn run_single_tunnel_session(
                     if ferr.len > 0u64 { cs.disconnect_reason = ferr; break }
                 }
                 if !check_shutdown_unregister(rt, fd, conn, mut h2, mut h2_tx, mut tls_tx, upstreams.len(), mut cs) { break }
+                if !check_h2_ping_keepalive(rt, fd, conn, mut h2_tx, mut tls_tx, std.sys.Clock.now(), mut cs) { break }
                 poll_evs.clear()
                 let timeout_ns: u64 = if upstreams.len() > 0u64 || cs.unreg_sent { 100_000_000u64 } else { 500_000_000u64 }
                 let n_ev = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(timeout_ns))? } catch {

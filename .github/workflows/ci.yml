@@ -46,12 +46,18 @@ jobs:
           blood check
           blood test
 
-      - name: Build release binary & smoke-test CLI
+      - name: Build release binaries & smoke-test CLI (pure-Blood + AWS-LC)
         run: |
-          blood build --release --opt 3 --lto full -o dist/veind
-          strip dist/veind || true
-          if [ "$(uname -s)" = "Darwin" ]; then codesign -s - -f dist/veind; fi
-          ls -lh dist/veind
+          blood build veind.main --release --opt 3 --lto full -o dist/veind
+          blood build veind_awslc.main --release --opt 3 --lto full -o dist/veind-awslc
+          strip dist/veind dist/veind-awslc || true
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign -s - -f dist/veind
+            codesign -s - -f dist/veind-awslc
+          fi
+          ls -lh dist/veind dist/veind-awslc
           ./dist/veind version
+          ./dist/veind-awslc version
           ./dist/veind tunnel ingress validate -c deploy/config.example.yml
           ./dist/veind tunnel ingress rule https://api.example.com/v1/users -c deploy/config.example.yml
+          ./dist/veind-awslc tunnel ingress validate -c deploy/config.example.yml

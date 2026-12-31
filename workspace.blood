@@ -1,0 +1,7 @@
+Workspace {
+    members: [".", "cmd/veind-awslc"]
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

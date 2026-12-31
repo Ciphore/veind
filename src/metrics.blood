@@ -76,7 +76,7 @@ pub fn wait_for_shutdown_signal(rt: TunnelRuntime, _quiet: bool) needs { std.sys
 
 /// Renders Prometheus exposition format metrics from `TunnelRuntime`.
 pub fn render_prometheus_metrics(rt: TunnelRuntime) -> str needs { std.sys.Clock } {
-    let (ha, reqs, active, ws, tcp, errs, pool_hits, pool_idle, ver, reloads, tx, rx) = std.sync.Shared.with(rt.atomics, { a =>
+    let (ha, reqs, active, ws, tcp, errs, pool_hits, pool_idle, ver, reloads, tx, rx, pings, ping_to) = std.sync.Shared.with(rt.atomics, { a =>
         (
             std.sync.Atomic.load(a.ha_connections, std.sync.Ordering.Relaxed),
             std.sync.Atomic.load(a.requests_total, std.sync.Ordering.Relaxed),
@@ -90,11 +90,13 @@ pub fn render_prometheus_metrics(rt: TunnelRuntime) -> str needs { std.sys.Clock
             std.sync.Atomic.load(a.config_reloads_total, std.sync.Ordering.Relaxed),
             std.sync.Atomic.load(a.bytes_tx_total, std.sync.Ordering.Relaxed),
             std.sync.Atomic.load(a.bytes_rx_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.h2_pings_sent_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.h2_ping_timeouts_total, std.sync.Ordering.Relaxed),
         )
     })
     let now_ns = std.sys.Clock.now()
     let up_s = if now_ns >= rt.start_mono_ns { (now_ns - rt.start_mono_ns) / 1_000_000_000u64 } else { 0u64 }
-    let out = std.bytes.Bytes.with_capacity(1_792u64)
+    let out = std.bytes.Bytes.with_capacity(2_048u64)
     out.push_str("# HELP veind_ha_connections Active registered Cloudflare Edge HA connections.\n# TYPE veind_ha_connections gauge\nveind_ha_connections ${ha}\n")
     out.push_str("# HELP veind_requests_total Total tunneled requests received from Cloudflare Edge.\n# TYPE veind_requests_total counter\nveind_requests_total ${reqs}\n")
     out.push_str("# HELP veind_active_streams Currently open proxied upstream streams.\n# TYPE veind_active_streams gauge\nveind_active_streams ${active}\n")
@@ -107,6 +109,8 @@ pub fn render_prometheus_metrics(rt: TunnelRuntime) -> str needs { std.sys.Clock
     out.push_str("# HELP veind_config_reloads_total Successful SIGHUP local YAML ingress reloads.\n# TYPE veind_config_reloads_total counter\nveind_config_reloads_total ${reloads}\n")
     out.push_str("# HELP veind_bytes_tx_total Total response payload bytes sent to Cloudflare Edge.\n# TYPE veind_bytes_tx_total counter\nveind_bytes_tx_total ${tx}\n")
     out.push_str("# HELP veind_bytes_rx_total Total request payload bytes received from Cloudflare Edge.\n# TYPE veind_bytes_rx_total counter\nveind_bytes_rx_total ${rx}\n")
+    out.push_str("# HELP veind_h2_pings_sent_total HTTP/2 keepalive PING frames sent to detect dead NATs.\n# TYPE veind_h2_pings_sent_total counter\nveind_h2_pings_sent_total ${pings}\n")
+    out.push_str("# HELP veind_h2_ping_timeouts_total Edge connections recycled after HTTP/2 PING ACK timeout.\n# TYPE veind_h2_ping_timeouts_total counter\nveind_h2_ping_timeouts_total ${ping_to}\n")
     out.push_str("# HELP veind_uptime_seconds Process uptime in seconds.\n# TYPE veind_uptime_seconds gauge\nveind_uptime_seconds ${up_s}\n")
     try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
 }

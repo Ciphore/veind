@@ -164,11 +164,17 @@ pub fn parse_yaml_config(text: str) -> YamlTunnelConfig fails { TunnelError } {
                             .Some(or_id) => parse_origin_request_yaml(doc, or_id, global_or),
                             .None => OriginRequestConfig.clone_cfg(global_or),
                         }
+                        let path_re: Option<PathRegex> = if path.len > 0u64 {
+                            .Some(PathRegex.compile(path)?)
+                        } else {
+                            .None
+                        }
                         rules.push(IngressRule {
                             hostname,
                             path,
                             service: svc,
                             origin_req: rule_or,
+                            path_re,
                         })
                     }
                     .None => ()

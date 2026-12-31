@@ -131,6 +131,7 @@ pub struct IngressRule {
     pub path: str,
     pub service: OriginService,
     pub origin_req: OriginRequestConfig,
+    pub path_re: Option<PathRegex> = .None,
 }
 
 pub struct IngressConfig {
@@ -478,11 +479,17 @@ pub fn parse_update_config(body: [u8]) -> IngressConfig fails { TunnelError } {
                                         .Some(or_v) => parse_origin_request_json(or_v, global_or),
                                         .None => OriginRequestConfig.clone_cfg(global_or),
                                     }
+                                    let path_re: Option<PathRegex> = if path.len > 0u64 {
+                                        .Some(PathRegex.compile(path)?)
+                                    } else {
+                                        .None
+                                    }
                                     rules.push(IngressRule {
                                         hostname,
                                         path,
                                         service: svc,
                                         origin_req: rule_or,
+                                        path_re,
                                     })
                                 }
                             }
@@ -536,42 +543,29 @@ pub fn hostname_matches(pattern: str, req_host: str) -> bool {
     false
 }
 
-/// Matches a Cloudflare ingress path pattern against a request path.
-/// Handles empty catch-all, literal prefixes (`/api`), and common Cloudflare dashboard anchors
-/// (`^/api(/.*)?$`, `^/api/.*`, `^/exact$`).
+/// Matches a Cloudflare ingress path pattern against a request path using linear-time RE2 semantics.
+/// Empty pattern matches all paths; non-empty patterns compile as RE2-compatible regular expressions.
 pub fn path_matches(pattern: str, req_path: str) -> bool {
     let p = pattern.trim()
-    if p.len == 0u64 || p == "*" || p == ".*" || p == "^/.*$" || p == "/" {
-        return true
+    if p.len == 0u64 { return true }
+    match try PathRegex.compile(p) {
+        .Ok(re) => re.is_match(req_path),
+        .Err(_) => false,
     }
-    let anchored_start = p.starts_with("^")
-    let clean = if anchored_start { p[1u64 .. p.len].clone() } else { p.clone() }
-    let anchored_end = clean.ends_with("$")
-    if anchored_end {
-        clean = clean[0u64 .. clean.len - 1u64].clone()
+}
+
+priv fn rule_path_matches(rule: IngressRule, req_path: str) -> bool {
+    if rule.path.len == 0u64 { return true }
+    match rule.path_re {
+        .Some(re) => re.is_match(req_path),
+        .None => path_matches(rule.path, req_path),
     }
-    if clean.ends_with("(/.*)?") {
-        let base = clean[0u64 .. clean.len - 6u64]
-        return req_path == base || req_path.starts_with("${base}/")
-    }
-    if clean.ends_with("/.*") {
-        let base = clean[0u64 .. clean.len - 2u64] // keeps trailing '/'
-        return req_path.starts_with(base)
-    }
-    if clean.ends_with(".*") {
-        let base = clean[0u64 .. clean.len - 2u64]
-        return req_path.starts_with(base)
-    }
-    if anchored_end {
-        return req_path == clean
-    }
-    req_path.starts_with(clean)
 }
 
 /// Resolves the first matching ingress rule for `(host, path)`.
 pub fn IngressConfig.resolve(cfg: IngressConfig, host: str, path: str) -> Option<ResolvedRoute> {
     for rule in cfg.rules {
-        if hostname_matches(rule.hostname, host) && path_matches(rule.path, path) {
+        if hostname_matches(rule.hostname, host) && rule_path_matches(rule, path) {
             return .Some(ResolvedRoute {
                 service: OriginService.clone_svc(rule.service),
                 origin_req: OriginRequestConfig.clone_cfg(rule.origin_req),
@@ -582,7 +576,7 @@ pub fn IngressConfig.resolve(cfg: IngressConfig, host: str, path: str) -> Option
 }
 
 /// Validates ingress rules using `cloudflared tunnel ingress validate` semantics.
-/// Fails if rules are empty or lack a catch-all final rule; returns non-fatal warnings.
+/// Fails if rules are empty, lack a catch-all final rule, or contain an invalid path regex.
 pub fn validate_ingress_config(cfg: IngressConfig) -> Vec<str> fails { TunnelError } {
     if cfg.rules.len() == 0u64 {
         fail TunnelError.BadConfig { msg: "ingress configuration contains zero rules" }
@@ -600,6 +594,9 @@ pub fn validate_ingress_config(cfg: IngressConfig) -> Vec<str> fails { TunnelErr
         let r = cfg.rules[i]
         if i < last_idx && r.hostname.len == 0u64 && r.path.len == 0u64 {
             warnings.push("ingress rule #${i + 1u64} is a catch-all before the final rule; subsequent rules are unreachable")
+        }
+        if r.path.len > 0u64 && r.path_re is .None {
+            let _ = PathRegex.compile(r.path)?
         }
         if r.origin_req.no_tls_verify_requested {
             warnings.push("rule #${i + 1u64} sets noTLSVerify: true — veind enforces TLS verification; pin your self-signed cert via originRequest.caPool (or --origin-ca-pool)")
@@ -643,12 +640,16 @@ pub fn match_ingress_url(cfg: IngressConfig, full_url: str) -> Option<(u64, Ingr
     let idx: u64 = 0u64
     while idx < cfg.rules.len() {
         let rule = cfg.rules[idx]
-        if hostname_matches(rule.hostname, host) && path_matches(rule.path, path) {
+        if hostname_matches(rule.hostname, host) && rule_path_matches(rule, path) {
             return .Some((idx + 1u64, IngressRule {
                 hostname: rule.hostname.clone(),
                 path: rule.path.clone(),
                 service: OriginService.clone_svc(rule.service),
                 origin_req: OriginRequestConfig.clone_cfg(rule.origin_req),
+                path_re: match rule.path_re {
+                    .Some(re) => .Some(PathRegex.clone_re(re)),
+                    .None => .None,
+                },
             }))
         }
         idx += 1u64

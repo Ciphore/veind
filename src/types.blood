@@ -315,6 +315,8 @@ pub struct TunnelAtomics {
     pub config_reloads_total: std.sync.Atomic<u64>,
     pub bytes_tx_total: std.sync.Atomic<u64>,
     pub bytes_rx_total: std.sync.Atomic<u64>,
+    pub h2_pings_sent_total: std.sync.Atomic<u64>,
+    pub h2_ping_timeouts_total: std.sync.Atomic<u64>,
 }
 
 pub fn TunnelAtomics.new() -> TunnelAtomics {
@@ -334,6 +336,8 @@ pub fn TunnelAtomics.new() -> TunnelAtomics {
         config_reloads_total: std.sync.Atomic.new(0u64),
         bytes_tx_total: std.sync.Atomic.new(0u64),
         bytes_rx_total: std.sync.Atomic.new(0u64),
+        h2_pings_sent_total: std.sync.Atomic.new(0u64),
+        h2_ping_timeouts_total: std.sync.Atomic.new(0u64),
     }
 }
 
