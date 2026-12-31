@@ -1,0 +1,14 @@
+namespace veind
+
+/// Errors surfaced by veind's tunnel parser, DNS discovery, Cap'n Proto RPC,
+/// quick-tunnel API, ingress router, and reverse proxy.
+@derive(Eq, Show)
+pub enum TunnelError {
+    BadToken { msg: str },
+    BadConfig { msg: str },
+    Io { msg: str },
+    Dns { msg: str },
+    Capnp { msg: str },
+    Protocol { msg: str },
+    QuickTunnel { msg: str },
+}

@@ -1,0 +1,238 @@
+namespace veind
+
+// Graceful OS signal watcher (`SIGINT`/`SIGTERM` shutdown + `SIGHUP` local `config.yml`
+// hot-reload) and optional lightweight Prometheus `/metrics` + `/ready` HTTP endpoint.
+
+/// Reloads ingress rules from a local `cloudflared`-compatible YAML config file on `SIGHUP`.
+/// On parse or validation error, logs the error and preserves the currently active routing table.
+pub fn reload_local_config(rt: TunnelRuntime, cfg_path: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if cfg_path.len == 0u64 {
+        rt.log(LogLevel.Warn, "veind", "received SIGHUP but no --config file is active")
+        return false
+    }
+    let ycfg = match try load_yaml_config_file(cfg_path) {
+        .Ok(y) => y,
+        .Err(e) => {
+            rt.log(LogLevel.Error, "veind", "SIGHUP reload failed (keeping active config): ${e}")
+            return false
+        }
+    }
+    for w in ycfg.warnings {
+        rt.log(LogLevel.Warn, "config", w)
+    }
+    if ycfg.has_ingress {
+        let n_rules = ycfg.ingress.rules.len()
+        rt.apply_local_ingress(IngressConfig { version: ycfg.ingress.version, rules: ycfg.ingress.rules.clone() })
+        rt.log(LogLevel.Info, "veind", "reloaded ${n_rules} ingress rule(s) from ${cfg_path}")
+        return true
+    }
+    if ycfg.url.len > 0u64 {
+        match try IngressConfig.single_origin(ycfg.url.clone(), OriginRequestConfig.clone_cfg(ycfg.global_origin_req)) {
+            .Ok(ic) => {
+                rt.apply_local_ingress(ic)
+                rt.log(LogLevel.Info, "veind", "reloaded single origin '${ycfg.url}' from ${cfg_path}")
+                return true
+            }
+            .Err(e) => {
+                rt.log(LogLevel.Error, "veind", "SIGHUP reload invalid url (keeping active config): ${e}")
+                return false
+            }
+        }
+    }
+    rt.log(LogLevel.Warn, "veind", "SIGHUP reload skipped: '${cfg_path}' has no ingress rules or url")
+    false
+}
+
+/// Blocks the calling thread until `SIGINT`/`SIGTERM` arrives or `rt.is_shutdown()` becomes true,
+/// handling `SIGHUP` in-place to hot-reload local YAML ingress rules with zero downtime.
+/// Closing the signal watcher restores default OS signal handling so a second `SIGINT`/`SIGTERM`
+/// forces immediate exit during drain.
+pub fn wait_for_shutdown_signal(rt: TunnelRuntime, _quiet: bool) needs { std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let watcher = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) {
+        .Ok(w) => w,
+        .Err(_) => {
+            while !rt.is_shutdown() {
+                std.time.sleep(std.time.millis(200i64))
+            }
+            return
+        }
+    }
+    while !rt.is_shutdown() {
+        match try std.sys.Signals.wait(watcher, .Some(200_000_000u64)) {
+            .Ok(.Some(std.sys.Signal.Hup)) => {
+                let _ = reload_local_config(rt, rt.config_file_path)
+            }
+            .Ok(.Some(sig)) => {
+                rt.log(LogLevel.Info, "veind", "received ${sig}, unregistering tunnel connections (grace=${rt.grace_period_ms}ms)...")
+                rt.request_shutdown()
+                break
+            }
+            .Ok(.None) => continue,
+            .Err(_) => break,
+        }
+    }
+    let _ = try std.sys.Signals.close(move watcher)
+}
+
+/// Renders Prometheus exposition format metrics from `TunnelRuntime`.
+pub fn render_prometheus_metrics(rt: TunnelRuntime) -> str needs { std.sys.Clock } {
+    let (ha, reqs, active, ws, tcp, errs, pool_hits, pool_idle, ver, reloads, tx, rx) = std.sync.Shared.with(rt.atomics, { a =>
+        (
+            std.sync.Atomic.load(a.ha_connections, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.requests_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.active_streams, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.websockets_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.tcp_streams_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.upstream_errors_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.upstream_pool_hits_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.upstream_pool_idle, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.config_version, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.config_reloads_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.bytes_tx_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.bytes_rx_total, std.sync.Ordering.Relaxed),
+        )
+    })
+    let now_ns = std.sys.Clock.now()
+    let up_s = if now_ns >= rt.start_mono_ns { (now_ns - rt.start_mono_ns) / 1_000_000_000u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(1_792u64)
+    out.push_str("# HELP veind_ha_connections Active registered Cloudflare Edge HA connections.\n# TYPE veind_ha_connections gauge\nveind_ha_connections ${ha}\n")
+    out.push_str("# HELP veind_requests_total Total tunneled requests received from Cloudflare Edge.\n# TYPE veind_requests_total counter\nveind_requests_total ${reqs}\n")
+    out.push_str("# HELP veind_active_streams Currently open proxied upstream streams.\n# TYPE veind_active_streams gauge\nveind_active_streams ${active}\n")
+    out.push_str("# HELP veind_websockets_total Total tunneled WebSocket upgrade streams.\n# TYPE veind_websockets_total counter\nveind_websockets_total ${ws}\n")
+    out.push_str("# HELP veind_tcp_streams_total Total tunneled raw TCP streams.\n# TYPE veind_tcp_streams_total counter\nveind_tcp_streams_total ${tcp}\n")
+    out.push_str("# HELP veind_upstream_errors_total Upstream connect/read/TLS errors.\n# TYPE veind_upstream_errors_total counter\nveind_upstream_errors_total ${errs}\n")
+    out.push_str("# HELP veind_upstream_pool_hits_total Upstream requests served via reused keep-alive sockets.\n# TYPE veind_upstream_pool_hits_total counter\nveind_upstream_pool_hits_total ${pool_hits}\n")
+    out.push_str("# HELP veind_upstream_pool_idle Currently pooled idle upstream keep-alive sockets.\n# TYPE veind_upstream_pool_idle gauge\nveind_upstream_pool_idle ${pool_idle}\n")
+    out.push_str("# HELP veind_config_version Last applied Cloudflare remote ingress config version.\n# TYPE veind_config_version gauge\nveind_config_version ${ver}\n")
+    out.push_str("# HELP veind_config_reloads_total Successful SIGHUP local YAML ingress reloads.\n# TYPE veind_config_reloads_total counter\nveind_config_reloads_total ${reloads}\n")
+    out.push_str("# HELP veind_bytes_tx_total Total response payload bytes sent to Cloudflare Edge.\n# TYPE veind_bytes_tx_total counter\nveind_bytes_tx_total ${tx}\n")
+    out.push_str("# HELP veind_bytes_rx_total Total request payload bytes received from Cloudflare Edge.\n# TYPE veind_bytes_rx_total counter\nveind_bytes_rx_total ${rx}\n")
+    out.push_str("# HELP veind_uptime_seconds Process uptime in seconds.\n# TYPE veind_uptime_seconds gauge\nveind_uptime_seconds ${up_s}\n")
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+priv struct MetricsArgs {
+    pub bind_addr: str,
+    pub rt: TunnelRuntime,
+}
+
+priv fn parse_bind_addr(addr: str) -> Option<std.sys.SocketAddr> {
+    let t = addr.trim()
+    let colon: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < t.len {
+        if t.byte(i) == 58u8 { colon = .Some(i) }
+        i += 1u64
+    }
+    let .Some(ci) = colon else { return .None }
+    let host_raw = t[0u64 .. ci].trim()
+    let host = if host_raw.len == 0u64 || host_raw == "localhost" { "127.0.0.1" } else { host_raw }
+    let port_u = try { std.num.parse_u64(t[ci + 1u64 .. t.len].trim())? } catch { _ => return .None }
+    if port_u == 0u64 || port_u > 65535u64 { return .None }
+    match try std.sys.SocketAddr.parse_ip(host, port_u.to_u16()) {
+        .Ok(sa) => .Some(sa),
+        .Err(_) => .None,
+    }
+}
+
+priv fn serve_metrics_conn(move fd: std.os.Fd, rt: TunnelRuntime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2u64)
+    let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(2_000_000_000u64))? } catch { _ => return }
+    if n_ev == 0u64 { return }
+    let rx = std.bytes.Bytes.with_capacity(2_048u64)
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, 2_048u64)? } catch { _ => return }
+    if n == 0u64 { return }
+    let req_s = try { std.bytes.to_str(rx.view_of())? } catch { _ => "" }
+
+    let (status_line, ctype, body) = if req_s.starts_with("GET /ready") {
+        let ha = std.sync.Shared.with(rt.atomics, { a =>
+            std.sync.Atomic.load(a.ha_connections, std.sync.Ordering.Acquire)
+        })
+        if ha > 0u64 {
+            ("HTTP/1.1 200 OK", "application/json", "{\"status\":200,\"readyConnections\":${ha}}\n")
+        } else {
+            ("HTTP/1.1 503 Service Unavailable", "application/json", "{\"status\":503,\"readyConnections\":0}\n")
+        }
+    } else if req_s.starts_with("GET /metrics") || req_s.starts_with("GET / ") {
+        ("HTTP/1.1 200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus_metrics(rt))
+    } else {
+        ("HTTP/1.1 404 Not Found", "text/plain; charset=utf-8", "not found\n")
+    }
+    let body_b: [u8] = body
+    let resp = "${status_line}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body_b.len}\r\nConnection: close\r\n\r\n${body}"
+    let resp_b: [u8] = resp
+    let _ = try std.sys.Net.send(fd, resp_b)
+}
+
+priv fn metrics_server_loop(move args: MetricsArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(addr) = parse_bind_addr(args.bind_addr) else {
+        args.rt.log(LogLevel.Error, "metrics", "invalid --metrics address '${args.bind_addr}'")
+        args.rt.drop()
+        return
+    }
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 64 }) {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            args.rt.log(LogLevel.Error, "metrics", "listen on ${args.bind_addr} failed: ${e}")
+            args.rt.drop()
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => {
+            args.rt.drop()
+            return
+        }
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let _ = try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    args.rt.log(LogLevel.Info, "metrics", "listening on http://${args.bind_addr}/metrics (/ready)")
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while !args.rt.is_shutdown() {
+        evs.clear()
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(250_000_000u64))? } catch { _ => break }
+        if n_ev == 0u64 { continue }
+        loop {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(conn) => serve_metrics_conn(move conn, args.rt),
+                .Err(_) => break,
+            }
+        }
+    }
+    args.rt.drop()
+}
+
+/// Runs the Prometheus `/metrics` and `/ready` HTTP server until `rt.is_shutdown()`.
+pub fn run_metrics_server(
+    bind_addr: str,
+    move rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    metrics_server_loop(MetricsArgs { bind_addr: bind_addr.clone(), rt })
+}
+
+pub fn spawn_metrics_server(
+    bind_addr: str,
+    move rt: TunnelRuntime,
+    _quiet: bool,
+) -> Option<std.sys.Thread<()>> needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let args = MetricsArgs { bind_addr: bind_addr.clone(), rt }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("veind-metrics") }, { move a => metrics_server_loop(move a) }) {
+        .Ok(h) => .Some(move h),
+        .Err(e) => {
+            e.arg.rt.drop()
+            .None
+        }
+    }
+}

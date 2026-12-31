@@ -1,0 +1,164 @@
+namespace veind
+
+// HA tunnel supervisor and top-level library entrypoints.
+//
+// Uses Blood structured concurrency (`scope` / `fork` over `std.tasks.Tasks`) so `tls.Tls`
+// (whether pure-Blood `tls.Unaudited` or native `tls.awslc.Live`) and `OriginHandler` layers
+// flow cleanly into every HA worker slot. Discovers Cloudflare Edge IPs (DNS SRV -> region1/2
+// -> fallback), connects HA slot 0 first so edge registration settles cleanly, then staggers
+// HA slots `1..N-1` by 1s each.
+
+priv fn make_client_id() -> [u8; 16] needs { std.sys.Random } {
+    let cid: [u8; 16] = [0u8; 16]
+    match try std.sys.Random.bytes(16u64) {
+        .Ok(bs) => {
+            let i: u64 = 0u64
+            while i < 16u64 { cid[i] = bs[i]; i += 1u64 }
+            cid[6] = (cid[6] & 0x0fu8) | 0x40u8
+            cid[8] = (cid[8] & 0x3fu8) | 0x80u8
+        }
+        .Err(_) => ()
+    }
+    cid
+}
+
+priv fn run_supervisor_workers(
+    move cfg: TunnelConfig,
+    rt: TunnelRuntime,
+    metrics_addr: str,
+    wait_signals: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, OriginHandler } {
+    let eff_region = if cfg.edge_region.len > 0u64 { cfg.edge_region } else { cfg.creds.endpoint }
+    let pool = match cfg.edge_override {
+        .Some(ov) => ov,
+        .None => discover_edges_with_ip_version(eff_region, cfg.edge_ip_version),
+    }
+    let ha: u8 = if cfg.ha_connections == 0u8 { 1u8 } else if cfg.ha_connections > 4u8 { 4u8 } else { cfg.ha_connections }
+    let reg_desc = if eff_region.len > 0u64 { eff_region } else { "global" }
+    rt.log(LogLevel.Info, "veind", "discovered edges r1=${pool.region1.len()} r2=${pool.region2.len()} region=${reg_desc} ip=${cfg.edge_ip_version} ha=${ha} tunnel=${cfg.creds.tunnel_id_str}")
+    let client_id = make_client_id()
+    let quiet = cfg.quiet
+    let creds = cfg.creds.clone_creds()
+    let edge_ca_pem = cfg.edge_ca_pem.clone()
+    let edge_sni = cfg.edge_sni.clone()
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+
+        if metrics_addr.len > 0u64 {
+            let mt: std.tasks.Task<(), std.tasks.NoError> = fork {
+                run_metrics_server(metrics_addr, rt.share())
+            }
+            tasks.push_linear(move mt)
+        }
+
+        let t0: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_tunnel_conn_worker(TunnelConnArgs {
+                rt: rt.share(),
+                creds: creds.clone_creds(),
+                pool: EdgePool { region1: pool.region1.clone(), region2: pool.region2.clone() },
+                conn_index: 0u8,
+                client_id,
+                edge_ca_pem: edge_ca_pem.clone(),
+                edge_sni: edge_sni.clone(),
+            })
+        }
+        tasks.push_linear(move t0)
+
+        let wait_ms: u64 = 0u64
+        while wait_ms < 10_000u64 && !rt.is_shutdown() {
+            let ready = std.sync.Shared.with(rt.atomics, { a =>
+                std.sync.Atomic.load(a.conn0_registered, std.sync.Ordering.Acquire) != 0u32
+            })
+            if ready { break }
+            std.time.sleep(std.time.millis(100i64))
+            wait_ms += 100u64
+        }
+
+        let ci: u8 = 1u8
+        while ci < ha && !rt.is_shutdown() {
+            let st_ms: u64 = 0u64
+            while st_ms < 1000u64 && !rt.is_shutdown() {
+                std.time.sleep(std.time.millis(100i64))
+                st_ms += 100u64
+            }
+            if rt.is_shutdown() { break }
+            let idx = ci
+            let ti: std.tasks.Task<(), std.tasks.NoError> = fork {
+                run_tunnel_conn_worker(TunnelConnArgs {
+                    rt: rt.share(),
+                    creds: creds.clone_creds(),
+                    pool: EdgePool { region1: pool.region1.clone(), region2: pool.region2.clone() },
+                    conn_index: idx,
+                    client_id,
+                    edge_ca_pem: edge_ca_pem.clone(),
+                    edge_sni: edge_sni.clone(),
+                })
+            }
+            tasks.push_linear(move ti)
+            ci += 1u8
+        }
+
+        if wait_signals {
+            wait_for_shutdown_signal(rt, quiet)
+        }
+
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+        })
+    }
+    rt.clear_wakers()
+}
+
+/// Runs the supervised HA tunnel using an externally owned `TunnelRuntime` until `rt.request_shutdown()`.
+pub fn run_tunnel_with_runtime(
+    move cfg: TunnelConfig,
+    rt: TunnelRuntime,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, OriginHandler } {
+    run_supervisor_workers(move cfg, rt, "", false)
+}
+
+/// Embeddable library entrypoint: serves tunneled HTTP traffic directly through the caller's
+/// `OriginHandler` layer until `SIGINT`/`SIGTERM`, with zero sidecar process.
+pub fn run_with_handler(
+    move cfg: TunnelConfig,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls, OriginHandler } {
+    let metrics_addr = cfg.metrics_addr.clone()
+    let rt = TunnelRuntime.new_configured(
+        IngressConfig { version: cfg.fallback_ingress.version, rules: cfg.fallback_ingress.rules.clone() },
+        DispatchMode.InProcessHandler,
+        cfg.ca_pem_path.clone(),
+        cfg.quiet,
+        cfg.log_level,
+        cfg.use_color,
+        cfg.json_logs,
+        cfg.config_file_path.clone(),
+        cfg.grace_period_ms,
+        std.sys.Clock.now(),
+    )
+    run_supervisor_workers(move cfg, rt, metrics_addr, true)
+    rt.drop()
+}
+
+/// Runs `veind` in reverse-proxy daemon mode (`DispatchMode.ReverseProxy`) until `SIGINT`/`SIGTERM`.
+pub fn run_proxy(
+    move cfg: TunnelConfig,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } {
+    provide { NoopOriginHandler } {
+        let metrics_addr = cfg.metrics_addr.clone()
+        let rt = TunnelRuntime.new_configured(
+            IngressConfig { version: cfg.fallback_ingress.version, rules: cfg.fallback_ingress.rules.clone() },
+            DispatchMode.ReverseProxy,
+            cfg.ca_pem_path.clone(),
+            cfg.quiet,
+            cfg.log_level,
+            cfg.use_color,
+            cfg.json_logs,
+            cfg.config_file_path.clone(),
+            cfg.grace_period_ms,
+            std.sys.Clock.now(),
+        )
+        run_supervisor_workers(move cfg, rt, metrics_addr, true)
+        rt.drop()
+    }
+}

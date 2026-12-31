@@ -1,0 +1,238 @@
+namespace veind
+
+// Pure-Blood `cloudflared`-compatible YAML configuration loader (`--config config.yml`).
+//
+// Powered by Blood's zero-FFI, zero-capability `yaml` package. Supports standard `cloudflared`
+// fields (`tunnel`, `credentials-file`, `ingress`, `originRequest`, `url`, `metrics`,
+// `ha-connections`, `edge-ip-version`, `region`, `grace-period`, `loglevel`, `protocol`).
+
+pub struct YamlTunnelConfig {
+    pub tunnel: str,
+    pub credentials_file: str,
+    pub token: str,
+    pub token_file: str,
+    pub url: str,
+    pub has_ingress: bool,
+    pub ingress: IngressConfig,
+    pub global_origin_req: OriginRequestConfig,
+    pub metrics: str,
+    pub ha_connections: u8,
+    pub edge_ip_version: str,
+    pub edge_region: str,
+    pub grace_period_ms: u64,
+    pub loglevel: str,
+    pub protocol: str,
+    pub warnings: Vec<str>,
+}
+
+priv fn yaml_str_field(doc: yaml.Doc, map: yaml.NodeId, key: str) -> str {
+    match doc.get(map, key) {
+        .Some(id) => {
+            let resolved = doc.resolve(id) ?? id
+            (doc.as_str(resolved) ?? "").trim()
+        }
+        .None => "",
+    }
+}
+
+priv fn yaml_bool_field(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<bool> {
+    match doc.get(map, key) {
+        .Some(id) => {
+            let resolved = doc.resolve(id) ?? id
+            let s = ascii_lower_str((doc.as_str(resolved) ?? "").trim())
+            if s == "true" || s == "yes" || s == "on" || s == "1" { return .Some(true) }
+            if s == "false" || s == "no" || s == "off" || s == "0" { return .Some(false) }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn yaml_u64_field(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<u64> {
+    match doc.get(map, key) {
+        .Some(id) => {
+            let resolved = doc.resolve(id) ?? id
+            let s = (doc.as_str(resolved) ?? "").trim()
+            if s.len == 0u64 { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(s)
+            parsed
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_origin_request_yaml(doc: yaml.Doc, node: yaml.NodeId, base: OriginRequestConfig) -> OriginRequestConfig {
+    let out = OriginRequestConfig.clone_cfg(base)
+    let resolved = doc.resolve(node) ?? node
+    if !(doc.kind(resolved) is yaml.NodeKind.Map) { return out }
+
+    let hh = yaml_str_field(doc, resolved, "httpHostHeader")
+    if hh.len > 0u64 { out.http_host_header = hh }
+
+    let osn = yaml_str_field(doc, resolved, "originServerName")
+    if osn.len > 0u64 { out.origin_server_name = osn }
+
+    match yaml_bool_field(doc, resolved, "matchSNItoHost") {
+        .Some(b) => out.match_sni_to_host = b,
+        .None => ()
+    }
+
+    let ca = yaml_str_field(doc, resolved, "caPool")
+    if ca.len > 0u64 { out.ca_pool_path = ca }
+
+    let ct = yaml_str_field(doc, resolved, "connectTimeout")
+    if ct.len > 0u64 {
+        match parse_duration_ms(ct) {
+            .Some(ms) => { if ms > 0u64 { out.connect_timeout_ms = ms } }
+            .None => ()
+        }
+    }
+
+    match yaml_u64_field(doc, resolved, "keepAliveConnections") {
+        .Some(n) => out.keep_alive_connections = n,
+        .None => ()
+    }
+
+    let kat = yaml_str_field(doc, resolved, "keepAliveTimeout")
+    if kat.len > 0u64 {
+        match parse_duration_ms(kat) {
+            .Some(ms) => { if ms > 0u64 { out.keep_alive_timeout_ms = ms } }
+            .None => ()
+        }
+    }
+
+    match yaml_bool_field(doc, resolved, "disableChunkedEncoding") {
+        .Some(b) => out.disable_chunked_encoding = b,
+        .None => ()
+    }
+
+    match yaml_bool_field(doc, resolved, "noTLSVerify") {
+        .Some(b) => out.no_tls_verify_requested = b,
+        .None => ()
+    }
+    out
+}
+
+/// Parses a `cloudflared`-compatible YAML configuration document.
+pub fn parse_yaml_config(text: str) -> YamlTunnelConfig fails { TunnelError } {
+    let doc = try { yaml.Doc.parse(text)? } catch {
+        e => fail TunnelError.BadConfig { msg: "YAML parse error at line ${e.line}: ${e.msg}" },
+    }
+    let .Some(root_raw) = doc.root_id() else {
+        fail TunnelError.BadConfig { msg: "YAML config file is empty" }
+    }
+    let root = doc.resolve(root_raw) ?? root_raw
+    if !(doc.kind(root) is yaml.NodeKind.Map) {
+        fail TunnelError.BadConfig { msg: "YAML config root must be a mapping" }
+    }
+
+    let warnings: Vec<str> = []
+    let global_or = match doc.get(root, "originRequest") {
+        .Some(or_id) => parse_origin_request_yaml(doc, or_id, OriginRequestConfig.default_cfg()),
+        .None => OriginRequestConfig.default_cfg(),
+    }
+    if global_or.no_tls_verify_requested {
+        warnings.push("originRequest.noTLSVerify is set — veind enforces TLS verification; pin your self-signed cert via originRequest.caPool")
+    }
+
+    let rules: Vec<IngressRule> = []
+    let has_ingress = false
+    match doc.get(root, "ingress") {
+        .Some(ing_raw) => {
+            let ing_id = doc.resolve(ing_raw) ?? ing_raw
+            if !(doc.kind(ing_id) is yaml.NodeKind.Seq) {
+                fail TunnelError.BadConfig { msg: "`ingress` must be a YAML sequence" }
+            }
+            has_ingress = true
+            let n = doc.child_count(ing_id)
+            let i: u64 = 0u64
+            while i < n {
+                match doc.at(ing_id, i) {
+                    .Some(item_raw) => {
+                        let item = doc.resolve(item_raw) ?? item_raw
+                        if !(doc.kind(item) is yaml.NodeKind.Map) {
+                            fail TunnelError.BadConfig { msg: "ingress rule #${i + 1u64} must be a mapping" }
+                        }
+                        let svc_str = yaml_str_field(doc, item, "service")
+                        if svc_str.len == 0u64 {
+                            fail TunnelError.BadConfig { msg: "ingress rule #${i + 1u64} is missing required `service` field" }
+                        }
+                        let svc = parse_service_url(svc_str)?
+                        let hostname = ascii_lower_str(yaml_str_field(doc, item, "hostname"))
+                        let path = yaml_str_field(doc, item, "path")
+                        let rule_or = match doc.get(item, "originRequest") {
+                            .Some(or_id) => parse_origin_request_yaml(doc, or_id, global_or),
+                            .None => OriginRequestConfig.clone_cfg(global_or),
+                        }
+                        rules.push(IngressRule {
+                            hostname,
+                            path,
+                            service: svc,
+                            origin_req: rule_or,
+                        })
+                    }
+                    .None => ()
+                }
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+
+    let ha: u8 = match yaml_u64_field(doc, root, "ha-connections") {
+        .Some(n) => {
+            if n < 1u64 || n > 4u64 {
+                fail TunnelError.BadConfig { msg: "ha-connections in config must be 1..4" }
+            }
+            n.to_u8()
+        }
+        .None => 0u8,
+    }
+
+    let grace_ms: u64 = 0u64
+    let grace_s = yaml_str_field(doc, root, "grace-period")
+    if grace_s.len > 0u64 {
+        match parse_duration_ms(grace_s) {
+            .Some(ms) => grace_ms = ms,
+            .None => fail TunnelError.BadConfig { msg: "invalid grace-period '${grace_s}'" },
+        }
+    }
+
+    let proto = ascii_lower_str(yaml_str_field(doc, root, "protocol"))
+    if proto.len > 0u64 && proto != "http2" && proto != "auto" {
+        warnings.push("protocol '${proto}' requested in config — veind uses pure-Blood HTTP/2 (TCP:7844)")
+    }
+
+    let ingress_cfg = IngressConfig { version: 0u64, rules }
+    if has_ingress {
+        let v_warns = validate_ingress_config(ingress_cfg)?
+        for w in v_warns { warnings.push(w.clone()) }
+    }
+
+    YamlTunnelConfig {
+        tunnel: yaml_str_field(doc, root, "tunnel"),
+        credentials_file: yaml_str_field(doc, root, "credentials-file"),
+        token: yaml_str_field(doc, root, "token"),
+        token_file: yaml_str_field(doc, root, "token-file"),
+        url: yaml_str_field(doc, root, "url"),
+        has_ingress,
+        ingress: move ingress_cfg,
+        global_origin_req: move global_or,
+        metrics: yaml_str_field(doc, root, "metrics"),
+        ha_connections: ha,
+        edge_ip_version: ascii_lower_str(yaml_str_field(doc, root, "edge-ip-version")),
+        edge_region: ascii_lower_str(yaml_str_field(doc, root, "region")),
+        grace_period_ms: grace_ms,
+        loglevel: ascii_lower_str(yaml_str_field(doc, root, "loglevel")),
+        protocol: proto,
+        warnings,
+    }
+}
+
+/// Loads and parses a YAML configuration file from disk.
+pub fn load_yaml_config_file(path: str) -> YamlTunnelConfig needs { std.sys.Fs } fails { TunnelError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        _ => fail TunnelError.Io { msg: "failed to read config '${path}'" },
+    }
+    parse_yaml_config(text)?
+}

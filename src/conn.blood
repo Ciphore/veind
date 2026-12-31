@@ -1,0 +1,822 @@
+namespace veind
+
+// Single HA Cloudflare Tunnel HTTP/2 + TLS 1.3 + Cap'n Proto RPC connection worker.
+//
+// Uses stock Blood `tls` + `http.H2Conn` (`H2Mode.Streaming`) + `std.sys.Poller` + `std.sys.Waker`
+// with zero C FFI, HTTP/1.1 + HTTPS keep-alive pooling, and zero-downtime `--grace-period` drain.
+
+priv const Q_BOOTSTRAP: u32 = 0u32
+priv const Q_REGISTER: u32 = 1u32
+priv const Q_UNREGISTER: u32 = 2u32
+priv const CONN_BUF_CAP: u64 = 65_536u64
+priv const COALESCE_BYTES: u64 = 16_384u64
+priv const MAX_BUFFERED_BODY: u64 = 16_777_216u64
+
+priv struct BufferedStream {
+    pub id: u32,
+    pub head: ParsedCfRequestHead,
+    pub body: Vec<u8>,
+    pub too_large: bool,
+}
+
+priv struct ConnState {
+    pub ctrl_stream: u32,
+    pub ctrl_rx: std.bytes.Bytes,
+    pub bootstrap_cap: Option<u32>,
+    pub registered: bool,
+    pub rotate_ip: bool,
+    pub unreg_sent: bool,
+    pub unreg_acked: bool,
+    pub unreg_deadline_ns: u64,
+    pub drain_deadline_ns: u64,
+    pub buffered: Vec<BufferedStream>,
+    pub running: bool,
+    pub disconnect_reason: str,
+}
+
+pub struct TunnelConnArgs {
+    pub rt: TunnelRuntime,
+    pub creds: TunnelCredentials,
+    pub pool: EdgePool,
+    pub conn_index: u8,
+    pub client_id: [u8; 16],
+    pub edge_ca_pem: str,
+    pub edge_sni: str,
+}
+
+priv fn take_buffered_stream(mut list: Vec<BufferedStream>, id: u32) -> Option<BufferedStream> {
+    if list.len() == 0u64 { return .None }
+    let kept: Vec<BufferedStream> = []
+    let out: Option<BufferedStream> = .None
+    for item in move std.mem.take(mut list) {
+        if item.id == id && out is .None {
+            out = .Some(move item)
+        } else {
+            kept.push(move item)
+        }
+    }
+    list = move kept
+    out
+}
+
+priv fn append_buffered_body(mut list: Vec<BufferedStream>, id: u32, chunk: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id {
+            if list[i].body.len() + chunk.len > MAX_BUFFERED_BODY {
+                list[i].too_large = true
+            } else {
+                list[i].body.push_bytes(chunk)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn drop_buffered_stream(mut list: Vec<BufferedStream>, id: u32) {
+    let _ = take_buffered_stream(mut list, id)
+}
+
+priv fn flush_tls_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    if tx.len() > 0u64 {
+        std.sys.Net.send(fd, tx.view_of())?
+        tx.clear()
+    }
+}
+
+priv fn seal_and_flush_h2(
+    fd: std.os.Fd,
+    conn: tls.Conn,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+) -> str needs { std.sys.Net, tls.Tls } {
+    if h2_tx.len() == 0u64 { return "" }
+    try {
+        tls_seal_bytes(conn, h2_tx.view_of(), mut tls_tx)?
+        h2_tx.clear()
+        flush_tls_tx(fd, mut tls_tx)?
+        ""
+    } catch {
+        tls.Error.Alert { code, at } => "seal_alert:code=${code}:at=${at}",
+        tls.Error.Protocol { rule, at } => "seal_proto:${rule}:at=${at}",
+        tls.Error.Cert { fault, depth } => "seal_cert:${fault}:depth=${depth}",
+        tls.Error.Truncated { at } => "seal_trunc:at=${at}",
+        tls.Error.Io { fault } => "seal_io:${fault}",
+        tls.Error.Disabled => "seal_disabled",
+        std.sys.IoError { kind, path } => "send_io:${kind}:${path}",
+    }
+}
+
+priv fn flush_if_coalesced(
+    fd: std.os.Fd,
+    conn: tls.Conn,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    mut cs: ConnState,
+) -> bool needs { std.sys.Net, tls.Tls } {
+    if h2_tx.len() >= COALESCE_BYTES {
+        let ferr = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = ferr }
+            cs.running = false
+            return false
+        }
+    }
+    true
+}
+
+priv fn make_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(16u64)? } catch {
+        _ => return std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]),
+    }
+    let key: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 { key[i] = raw[i]; i += 1u64 }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+priv fn send_h2_tunnel_response(
+    mut h2: http.H2Conn,
+    stream: u32,
+    method: str,
+    resp: TunnelResponse,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) {
+    let status = resp.status
+    let no_body = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16) || method == "HEAD" || resp.body.len() == 0u64
+    let h2_head = build_cf_h2_response_head(status, resp.headers, false, false)
+    let _ = try h2.send_headers(stream, move h2_head, no_body, mut h2_tx)
+    if !no_body {
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.bytes_tx_total, resp.body.len(), std.sync.Ordering.Relaxed)
+        })
+        let _ = try h2.send_data(stream, resp.body.view_of(), true, mut h2_tx)
+    }
+}
+
+priv fn dispatch_buffered_stream(
+    rt: TunnelRuntime,
+    conn_index: u8,
+    mut h2: http.H2Conn,
+    move bs: BufferedStream,
+    mut h2_tx: std.bytes.Bytes,
+) needs { std.sys.Stdio, std.sys.Clock, OriginHandler } {
+    if bs.head.kind is CfStreamKind.Configuration {
+        match try parse_update_config(bs.body.view_of()) {
+            .Ok(new_cfg) => {
+                let ver = new_cfg.version
+                let n_rules = new_cfg.rules.len()
+                for r in new_cfg.rules {
+                    if r.origin_req.no_tls_verify_requested {
+                        rt.log(LogLevel.Warn, "c${conn_index}", "remote config requests noTLSVerify=true — veind enforces TLS verification; pin self-signed certs via originRequest.caPool")
+                    }
+                }
+                rt.apply_ingress(new_cfg)
+                rt.log(LogLevel.Info, "c${conn_index}", "applied remote config version=${ver} rules=${n_rules}")
+                let ack = format_update_config_ack(ver, .None)
+                let ack_hdrs: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
+                let _ = try h2.send_headers(bs.id, move ack_hdrs, false, mut h2_tx)
+                let ack_b: [u8] = ack
+                let _ = try h2.send_data(bs.id, ack_b, true, mut h2_tx)
+            }
+            .Err(e) => {
+                rt.log(LogLevel.Warn, "c${conn_index}", "rejected remote config: ${e}")
+                let ack = format_update_config_ack(0u64, .Some("${e}"))
+                let ack_hdrs: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
+                let _ = try h2.send_headers(bs.id, move ack_hdrs, false, mut h2_tx)
+                let ack_b: [u8] = ack
+                let _ = try h2.send_data(bs.id, ack_b, true, mut h2_tx)
+            }
+        }
+        return
+    }
+    if bs.too_large {
+        let resp = TunnelResponse.status_text(413u16, "payload too large\n")
+        send_h2_tunnel_response(mut h2, bs.id, bs.head.method, resp, mut h2_tx, rt)
+        return
+    }
+    if bs.head.kind is CfStreamKind.WebSocket || bs.head.kind is CfStreamKind.Tcp {
+        let err_head = build_cf_h2_response_head(502u16, [], true, false)
+        let _ = try h2.send_headers(bs.id, move err_head, true, mut h2_tx)
+        return
+    }
+    let method = bs.head.method.clone()
+    let req = TunnelRequest {
+        method: bs.head.method,
+        path: bs.head.path,
+        query: bs.head.query,
+        host: bs.head.host,
+        headers: bs.head.headers,
+        body: bs.body,
+    }
+    let resp = OriginHandler.handle(req)
+    send_h2_tunnel_response(mut h2, bs.id, method, resp, mut h2_tx, rt)
+}
+
+priv fn drive_edge_tls_handshake(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    sni: tls.ServerName,
+    roots: std.sync.Shared<tls.TrustStore>,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+) -> (tls.Conn, tls.PeerInfo) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { tls.Error, std.sys.IoError } {
+    let conn = tls.Tls.open_client(sni, roots, [], [], seed, now)?
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let step_res = try { tls_step_bytes(conn, mut rx, mut tx)? } catch {
+            e => {
+                tls.Tls.close(move conn)
+                fail e
+            }
+        }
+        match step_res {
+            tls.Step.Established { peer } => {
+                try { flush_tls_tx(fd, mut tx)? } catch {
+                    io_err => {
+                        tls.Tls.close(move conn)
+                        fail tls.Error.Io { fault: io_err }
+                    }
+                }
+                break (move conn, peer)
+            }
+            tls.Step.ServerEstablished { peer: _ } => {
+                tls.Tls.close(move conn)
+                fail tls.Error.Protocol { rule: .InternalError, at: .ServerHello }
+            }
+            tls.Step.NeedMore => {
+                try { flush_tls_tx(fd, mut tx)? } catch {
+                    io_err => {
+                        tls.Tls.close(move conn)
+                        fail tls.Error.Io { fault: io_err }
+                    }
+                }
+                evs.clear()
+                let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(5_000_000_000u64))? } catch {
+                    io_err => {
+                        tls.Tls.close(move conn)
+                        fail tls.Error.Io { fault: io_err }
+                    }
+                }
+                if n_ev == 0u64 {
+                    tls.Tls.close(move conn)
+                    fail tls.Error.Truncated { at: .ServerHello }
+                }
+                let n = try { std.sys.Net.recv_upto(fd, mut rx, CONN_BUF_CAP)? } catch {
+                    io_err => {
+                        tls.Tls.close(move conn)
+                        fail tls.Error.Io { fault: io_err }
+                    }
+                }
+                if n == 0u64 {
+                    tls.Tls.close(move conn)
+                    fail tls.Error.Truncated { at: .ServerHello }
+                }
+                continue
+            }
+        }
+    }
+}
+
+priv fn process_plain_h2(
+    rt: TunnelRuntime,
+    creds: TunnelCredentials,
+    edge: EdgeTarget,
+    conn_index: u8,
+    client_id: [u8; 16],
+    num_prev_attempts: u8,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    conn: tls.Conn,
+    mut h2: http.H2Conn,
+    mut plain: std.bytes.Bytes,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    mut upstreams: UpstreamPool,
+    mut cs: ConnState,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, OriginHandler } {
+    let at: u64 = 0u64
+    let ctrl_touched = false
+    while at < plain.len() && cs.running {
+        let ev_opt = try { h2.receive_stream(plain.view_of(), mut at, mut h2_tx)? } catch {
+            e => {
+                cs.disconnect_reason = "h2_receive:${e}"
+                cs.running = false
+                break
+            }
+        }
+        let .Some(ev) = ev_opt else { break }
+        match ev {
+            http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                let parsed = parse_cf_request_head(headers)
+                if parsed.kind is CfStreamKind.ControlStream {
+                    cs.ctrl_stream = stream
+                    ctrl_touched = true
+                    let ctrl_head: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
+                    let _ = try h2.send_headers(stream, move ctrl_head, false, mut h2_tx)
+                    let rpc = std.bytes.Bytes.with_capacity(512u64)
+                    encode_bootstrap(Q_BOOTSTRAP, mut rpc)
+                    let acct_b: [u8] = creds.account_tag
+                    let empty_ip: [u8; 0] = []
+                    encode_register_connection(
+                        Q_REGISTER,
+                        Q_BOOTSTRAP,
+                        acct_b,
+                        creds.tunnel_secret.view_of(),
+                        creds.tunnel_id,
+                        conn_index,
+                        client_id,
+                        CONNECTOR_VERSION,
+                        connector_arch_bytes(),
+                        empty_ip,
+                        num_prev_attempts,
+                        mut rpc,
+                    )
+                    let _ = try h2.send_data(stream, rpc.view_of(), false, mut h2_tx)
+                } else if parsed.kind is CfStreamKind.Configuration {
+                    let bs = BufferedStream { id: stream, head: move parsed, body: [], too_large: false }
+                    if end_stream {
+                        dispatch_buffered_stream(rt, conn_index, mut h2, move bs, mut h2_tx)
+                    } else {
+                        cs.buffered.push(move bs)
+                    }
+                } else {
+                    std.sync.Shared.with(rt.atomics, { a =>
+                        let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                    })
+                    rt.log(LogLevel.Debug, "c${conn_index}", "${parsed.method} ${parsed.host}${parsed.raw_path} kind=${parsed.kind}")
+                    if rt.dispatch_mode is DispatchMode.InProcessHandler {
+                        let bs = BufferedStream { id: stream, head: move parsed, body: [], too_large: false }
+                        if end_stream {
+                            dispatch_buffered_stream(rt, conn_index, mut h2, move bs, mut h2_tx)
+                        } else {
+                            cs.buffered.push(move bs)
+                        }
+                    } else {
+                        match rt.resolve_route(parsed.host, parsed.path) {
+                            .Some(route) => {
+                                upstreams.open_stream(stream, parsed, end_stream, route, mut poller, mut h2, mut h2_tx, rt)
+                            }
+                            .None => {
+                                let head_404 = build_cf_h2_response_head(404u16, [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", "24")], false, false)
+                                let _ = try h2.send_headers(stream, move head_404, false, mut h2_tx)
+                                let _ = try h2.send_data(stream, b"veind: no matching rule\n", true, mut h2_tx)
+                            }
+                        }
+                    }
+                }
+            }
+            http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                let blen = bytes.len()
+                if blen > 0u64 {
+                    let _ = try h2.release_stream_capacity(stream, blen, mut h2_tx)
+                }
+                if stream == cs.ctrl_stream && cs.ctrl_stream != 0u32 {
+                    if blen > 0u64 {
+                        cs.ctrl_rx.push_bytes(bytes.view_of())
+                    }
+                    loop {
+                        let frame_opt = try { capnp_try_take_frame(mut cs.ctrl_rx)? } catch {
+                            e => {
+                                cs.disconnect_reason = "capnp_frame:${e}"
+                                cs.running = false
+                                break
+                            }
+                        }
+                        let .Some(frame) = frame_opt else { break }
+                        let ret = try { decode_rpc_return_any(frame.view_of())? } catch { _ => continue }
+                        match ret {
+                            RpcReturn.BootstrapOk { answer_id, export_id } => {
+                                cs.bootstrap_cap = .Some(export_id)
+                                ctrl_touched = true
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                            }
+                            RpcReturn.Empty { answer_id } => {
+                                ctrl_touched = true
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                if answer_id == Q_UNREGISTER {
+                                    cs.unreg_acked = true
+                                    if upstreams.len() == 0u64 || rt.grace_period_ms == 0u64 {
+                                        cs.disconnect_reason = "unregister_complete"
+                                        cs.running = false
+                                        break
+                                    } else {
+                                        cs.drain_deadline_ns = std.sys.Clock.now() + rt.grace_period_ms * 1_000_000u64
+                                        rt.log(LogLevel.Info, "c${conn_index}", "unregistered; draining ${upstreams.len()} active stream(s) (grace=${rt.grace_period_ms}ms)")
+                                    }
+                                }
+                            }
+                            RpcReturn.RegisterOk { answer_id, uuid: _, location_name, remotely_managed } => {
+                                ctrl_touched = true
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                if !cs.registered {
+                                    cs.registered = true
+                                    std.sync.Shared.with(rt.atomics, { a =>
+                                        let _ = std.sync.Atomic.fetch_add(a.ha_connections, 1u64, std.sync.Ordering.Relaxed)
+                                        if conn_index == 0u8 {
+                                            std.sync.Atomic.store(a.conn0_registered, 1u32, std.sync.Ordering.Release)
+                                        }
+                                    })
+                                    rt.log(LogLevel.Info, "c${conn_index}", "registered edge=${edge.ip}:${edge.port} pop=${location_name} remote_config=${remotely_managed}")
+                                }
+                            }
+                            RpcReturn.RegisterErr { answer_id, cause, should_retry: _, retry_after_ns: _ } => {
+                                ctrl_touched = true
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                rt.log(LogLevel.Warn, "c${conn_index}", "register error cause=${cause} edge=${edge.ip}")
+                                cs.disconnect_reason = "register_err:${cause}"
+                                if cause == "EDUPCONN" { cs.rotate_ip = true }
+                                cs.running = false
+                                break
+                            }
+                            RpcReturn.Exception { answer_id, reason, kind } => {
+                                ctrl_touched = true
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                rt.log(LogLevel.Warn, "c${conn_index}", "RPC exception kind=${kind} reason=${reason}")
+                                cs.disconnect_reason = "rpc_exception:${kind}:${reason}"
+                                cs.running = false
+                                break
+                            }
+                            RpcReturn.Canceled { answer_id } => {
+                                cs.disconnect_reason = "rpc_canceled:${answer_id}"
+                                cs.running = false
+                                break
+                            }
+                            RpcReturn.Other { which: _ } => ()
+                        }
+                    }
+                    if end_stream && cs.running {
+                        cs.disconnect_reason = "ctrl_stream_eof"
+                        cs.running = false
+                    }
+                } else {
+                    if append_buffered_body(mut cs.buffered, stream, bytes.view_of()) {
+                        if end_stream {
+                            match take_buffered_stream(mut cs.buffered, stream) {
+                                .Some(bs) => dispatch_buffered_stream(rt, conn_index, mut h2, move bs, mut h2_tx),
+                                .None => ()
+                            }
+                        }
+                    } else {
+                        upstreams.on_h2_data(stream, bytes.view_of(), end_stream, mut poller, mut h2, mut h2_tx, rt)
+                    }
+                }
+            }
+            http.H2StreamEvent.Trailers { stream, trailers: _ } => {
+                match take_buffered_stream(mut cs.buffered, stream) {
+                    .Some(bs) => dispatch_buffered_stream(rt, conn_index, mut h2, move bs, mut h2_tx),
+                    .None => upstreams.on_h2_data(stream, b"", true, mut poller, mut h2, mut h2_tx, rt),
+                }
+            }
+            http.H2StreamEvent.Reset { stream, code } => {
+                if stream == cs.ctrl_stream && cs.ctrl_stream != 0u32 {
+                    cs.disconnect_reason = "ctrl_stream_reset:${code}"
+                    cs.running = false
+                } else {
+                    drop_buffered_stream(mut cs.buffered, stream)
+                    upstreams.on_h2_reset(stream, mut poller, rt)
+                }
+            }
+            http.H2StreamEvent.GoAway { last, code } => {
+                cs.disconnect_reason = "h2_goaway:last=${last}:code=${code}"
+                cs.running = false
+                break
+            }
+            http.H2StreamEvent.Informational { stream: _, headers: _ } => ()
+        }
+        if !flush_if_coalesced(fd, conn, mut h2_tx, mut tls_tx, mut cs) { break }
+    }
+    plain.clear()
+    if ctrl_touched && cs.running && h2_tx.len() > 0u64 {
+        let ferr = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = ferr }
+            cs.running = false
+        }
+    }
+}
+
+priv fn check_shutdown_unregister(
+    rt: TunnelRuntime,
+    fd: std.os.Fd,
+    conn: tls.Conn,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    active_streams: u64,
+    mut cs: ConnState,
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    if !rt.is_shutdown() { return true }
+    if rt.is_force_shutdown() {
+        if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = "force_shutdown" }
+        return false
+    }
+    if cs.unreg_acked {
+        if active_streams == 0u64 {
+            cs.disconnect_reason = "graceful_drain_complete"
+            return false
+        }
+        if std.sys.Clock.now() >= cs.drain_deadline_ns {
+            cs.disconnect_reason = "grace_period_expired"
+            return false
+        }
+        return true
+    }
+    if cs.registered && cs.ctrl_stream != 0u32 && !cs.unreg_sent {
+        cs.unreg_sent = true
+        cs.unreg_deadline_ns = std.sys.Clock.now() + 2_000_000_000u64
+        let rpc = std.bytes.Bytes.with_capacity(128u64)
+        match cs.bootstrap_cap {
+            .Some(cap_id) => encode_unregister_connection_imported(Q_UNREGISTER, cap_id, mut rpc),
+            .None => encode_unregister_connection(Q_UNREGISTER, Q_BOOTSTRAP, mut rpc),
+        }
+        let _ = try h2.send_data(cs.ctrl_stream, rpc.view_of(), false, mut h2_tx)
+        let ferr = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            cs.disconnect_reason = ferr
+            return false
+        }
+        return true
+    }
+    if !cs.registered || cs.ctrl_stream == 0u32 {
+        if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = "shutdown" }
+        return false
+    }
+    if std.sys.Clock.now() >= cs.unreg_deadline_ns {
+        if active_streams > 0u64 && rt.grace_period_ms > 0u64 {
+            cs.unreg_acked = true
+            cs.drain_deadline_ns = std.sys.Clock.now() + rt.grace_period_ms * 1_000_000u64
+            return true
+        }
+        if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = "unregister_timeout" }
+        return false
+    }
+    true
+}
+
+/// Runs one TLS 1.3 + HTTP/2 edge session until disconnect or graceful shutdown.
+pub fn run_single_tunnel_session(
+    rt: TunnelRuntime,
+    creds: TunnelCredentials,
+    edge: EdgeTarget,
+    conn_index: u8,
+    client_id: [u8; 16],
+    num_prev_attempts: u8,
+    edge_ca_pem: str,
+    edge_sni: str,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, OriginHandler } {
+    let ca_pem = if edge_ca_pem.len > 0u64 { edge_ca_pem } else { CF_ROOT_CAS_PEM }
+    let sni_host = if edge_sni.len > 0u64 { edge_sni } else { "h2.cftunnel.com" }
+
+    let roots = std.sync.Shared.new<tls.TrustStore>(try { tls.TrustStore.from_pem(ca_pem)? } catch { _ => return (false, false) })
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let sni = try { tls.ServerName.parse(sni_host)? } catch { _ => return (false, false) }
+    let seed_vec = try { std.sys.Random.bytes(32u64)? } catch { _ => return (false, false) }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 { seed[si] = seed_vec[si]; si += 1u64 }
+
+    let addr = try { std.sys.SocketAddr.parse_ip(edge.ip, edge.port)? } catch { _ => return (false, false) }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 15i64, nsec: 0i64 }))?
+    } catch {
+        e => {
+            rt.log(LogLevel.Warn, "c${conn_index}", "connect ${edge.ip}:${edge.port} failed: ${e}")
+            return (false, false)
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = try { std.sys.Poll.open()? } catch { _ => return (false, false) }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOKEN_EDGE }, std.sys.Interest.of(.Readable))
+
+    match try poller.waker(std.sys.Token { raw: TOKEN_WAKE }) {
+        .Ok(w) => {
+            rt.register_waker(w)
+            std.sys.Waker.release(move w)
+        }
+        .Err(_) => ()
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+    let tls_tx = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+    let plain = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+    let h2_tx = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+
+    let (conn, _peer) = try {
+        drive_edge_tls_handshake(fd, mut poller, sni, roots, seed, std.sys.Clock.wall(), mut rx, mut tls_tx)?
+    } catch {
+        tls.Error.Alert { code, at } => {
+            rt.log(LogLevel.Warn, "c${conn_index}", "TLS alert code=${code} at=${at} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Protocol { rule, at } => {
+            rt.log(LogLevel.Warn, "c${conn_index}", "TLS protocol rule=${rule} at=${at} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Cert { fault, depth } => {
+            rt.log(LogLevel.Error, "c${conn_index}", "TLS cert fault=${fault} depth=${depth} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Truncated { at } => {
+            rt.log(LogLevel.Warn, "c${conn_index}", "TLS truncated at=${at} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Io { fault } => {
+            rt.log(LogLevel.Warn, "c${conn_index}", "TLS io fault=${fault} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Disabled => {
+            rt.log(LogLevel.Error, "c${conn_index}", "TLS disabled by active tls.Tls provider (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        std.sys.IoError { kind, path } => {
+            rt.log(LogLevel.Warn, "c${conn_index}", "TLS sys io kind=${kind} path=${path} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+    }
+
+    let h2_cfg = http.H2Config {
+        max_streams: 512u32,
+        mode: .Streaming,
+        initial_stream_window: 524_288u32,
+        connection_window: 2_097_152u32,
+    }
+    let h2 = http.H2Conn.open_with_key(.Server, h2_cfg, make_sip_key(), mut h2_tx)
+    let init_err = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+    if init_err.len > 0u64 {
+        rt.log(LogLevel.Warn, "c${conn_index}", "initial SETTINGS failed edge=${edge.ip} reason=${init_err}")
+        tls.Tls.close(move conn)
+        return (false, false)
+    }
+
+    let cs = ConnState {
+        ctrl_stream: 0u32,
+        ctrl_rx: std.bytes.Bytes.with_capacity(2_048u64),
+        bootstrap_cap: .None,
+        registered: false,
+        rotate_ip: false,
+        unreg_sent: false,
+        unreg_acked: false,
+        unreg_deadline_ns: 0u64,
+        drain_deadline_ns: 0u64,
+        buffered: [],
+        running: true,
+        disconnect_reason: "",
+    }
+    let upstreams = UpstreamPool.new()
+    let session_start_ns = std.sys.Clock.now()
+
+    defer {
+        UpstreamPool.close_all(move upstreams, mut poller, rt)
+        if cs.registered {
+            std.sync.Shared.with(rt.atomics, { a =>
+                let _ = std.sync.Atomic.fetch_sub(a.ha_connections, 1u64, std.sync.Ordering.Relaxed)
+            })
+        }
+        let now_ns = std.sys.Clock.now()
+        let up_ns = if now_ns >= session_start_ns { now_ns - session_start_ns } else { 0u64 }
+        let up_s = up_ns / 1_000_000_000u64
+        let up_ds = (up_ns % 1_000_000_000u64) / 100_000_000u64
+        let reason = if cs.disconnect_reason.len > 0u64 { cs.disconnect_reason } else { "loop_exit" }
+        rt.log(LogLevel.Info, "c${conn_index}", "disconnect edge=${edge.ip}:${edge.port} uptime=${up_s}.${up_ds}s reason=${reason}")
+    }
+
+    let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
+    while cs.running {
+        if !check_shutdown_unregister(rt, fd, conn, mut h2, mut h2_tx, mut tls_tx, upstreams.len(), mut cs) { break }
+        let opened = try { tls_open_record_bytes(conn, mut rx, mut plain, mut tls_tx)? } catch {
+            e => { cs.disconnect_reason = "tls_open:${e}"; break }
+        }
+        if tls_tx.len() > 0u64 {
+            try { flush_tls_tx(fd, mut tls_tx)? } catch {
+                e => { cs.disconnect_reason = "tls_tx_flush:${e}"; break }
+            }
+        }
+        match opened {
+            tls.Opened.Data => {
+                process_plain_h2(rt, creds, edge, conn_index, client_id, num_prev_attempts, fd, mut poller, conn, mut h2, mut plain, mut h2_tx, mut tls_tx, mut upstreams, mut cs)
+                continue
+            }
+            tls.Opened.Handled => continue,
+            tls.Opened.PeerClosed => { cs.disconnect_reason = "tls_peer_closed"; break }
+            tls.Opened.NeedMore => {
+                if h2_tx.len() > 0u64 {
+                    let ferr = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+                    if ferr.len > 0u64 { cs.disconnect_reason = ferr; break }
+                }
+                if !check_shutdown_unregister(rt, fd, conn, mut h2, mut h2_tx, mut tls_tx, upstreams.len(), mut cs) { break }
+                poll_evs.clear()
+                let timeout_ns: u64 = if upstreams.len() > 0u64 || cs.unreg_sent { 100_000_000u64 } else { 500_000_000u64 }
+                let n_ev = try { std.sys.Poll.wait(mut poller, mut poll_evs, .Some(timeout_ns))? } catch {
+                    e => { cs.disconnect_reason = "poll_wait:${e}"; break }
+                }
+                let edge_ready = false
+                if n_ev > 0u64 {
+                    for ev in poll_evs {
+                        if ev.token.raw == TOKEN_EDGE {
+                            edge_ready = true
+                        } else if ev.token.raw == TOKEN_WAKE {
+                            ()
+                        } else if ev.token.raw >= TOKEN_UPSTREAM_BASE {
+                            upstreams.on_poll_event(ev, mut poller, mut h2, mut h2_tx, rt)
+                        }
+                    }
+                }
+                if upstreams.len() > 0u64 || upstreams.idle_len() > 0u64 {
+                    upstreams.tick(std.sys.Clock.now(), mut poller, mut h2, mut h2_tx, rt)
+                }
+                if h2_tx.len() > 0u64 {
+                    let ferr = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+                    if ferr.len > 0u64 { cs.disconnect_reason = ferr; break }
+                }
+                if edge_ready {
+                    match try std.sys.Net.recv_upto(fd, mut rx, CONN_BUF_CAP) {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                cs.disconnect_reason = "tcp_eof"
+                                break
+                            }
+                        }
+                        .Err(err) => {
+                            if !(err.kind is std.sys.IoKind.WouldBlock) {
+                                cs.disconnect_reason = "recv_upto:${err}"
+                                break
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+        }
+    }
+
+    h2.drain(mut h2_tx)
+    let _ = seal_and_flush_h2(fd, conn, mut h2_tx, mut tls_tx)
+    let _ = tls_close_notify_bytes(move conn, mut tls_tx)
+    let _ = try flush_tls_tx(fd, mut tls_tx)
+    (cs.registered, cs.rotate_ip)
+}
+
+/// Supervised reconnect loop for one HA connection slot.
+pub fn run_tunnel_conn_worker(move args: TunnelConnArgs) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, OriginHandler } {
+    provide { std.sys.Unix.Live } {
+        let attempt: u64 = 0u64
+        let backoff_ms: u64 = 1000u64
+        let prev_attempts: u8 = 0u8
+        while !args.rt.is_shutdown() {
+            let edge = args.pool.pick(args.conn_index, attempt)
+            let session_start_ns = std.sys.Clock.now()
+            let (was_reg, rotate) = run_single_tunnel_session(
+                args.rt,
+                args.creds,
+                edge,
+                args.conn_index,
+                args.client_id,
+                prev_attempts,
+                args.edge_ca_pem,
+                args.edge_sni,
+            )
+            let now_ns = std.sys.Clock.now()
+            let elapsed_ns = if now_ns >= session_start_ns { now_ns - session_start_ns } else { 0u64 }
+            if args.rt.is_shutdown() { break }
+            if rotate {
+                attempt += 1u64
+                continue
+            }
+            if was_reg && elapsed_ns >= 2_000_000_000u64 {
+                backoff_ms = 1000u64
+                prev_attempts = 0u8
+                std.time.sleep(std.time.millis(25i64))
+                continue
+            }
+            if !was_reg {
+                attempt += 1u64
+                if prev_attempts < 255u8 { prev_attempts += 1u8 }
+            }
+            let waited: u64 = 0u64
+            while waited < backoff_ms && !args.rt.is_shutdown() {
+                std.time.sleep(std.time.millis(100i64))
+                waited += 100u64
+            }
+            backoff_ms = if backoff_ms * 2u64 > 15_000u64 { 15_000u64 } else { backoff_ms * 2u64 }
+        }
+        args.rt.drop()
+    }
+}

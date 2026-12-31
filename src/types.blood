@@ -1,0 +1,542 @@
+namespace veind
+
+/// Public HTTP request passed to an embedded `OriginHandler`.
+pub struct TunnelRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub host: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// Public HTTP response returned by an embedded `OriginHandler`.
+pub struct TunnelResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+pub fn TunnelResponse.ok_text(text: str) -> TunnelResponse {
+    let body: Vec<u8> = []
+    let raw: [u8] = text
+    body.push_bytes(raw)
+    TunnelResponse {
+        status: 200u16,
+        headers: [
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Content-Length", "${body.len()}"),
+        ],
+        body,
+    }
+}
+
+pub fn TunnelResponse.ok_json(json: str) -> TunnelResponse {
+    let body: Vec<u8> = []
+    let raw: [u8] = json
+    body.push_bytes(raw)
+    TunnelResponse {
+        status: 200u16,
+        headers: [
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Content-Length", "${body.len()}"),
+        ],
+        body,
+    }
+}
+
+pub fn TunnelResponse.ok_html(html: str) -> TunnelResponse {
+    let body: Vec<u8> = []
+    let raw: [u8] = html
+    body.push_bytes(raw)
+    TunnelResponse {
+        status: 200u16,
+        headers: [
+            ("Content-Type", "text/html; charset=utf-8"),
+            ("Content-Length", "${body.len()}"),
+        ],
+        body,
+    }
+}
+
+pub fn TunnelResponse.status_text(status: u16, text: str) -> TunnelResponse {
+    let body: Vec<u8> = []
+    let raw: [u8] = text
+    body.push_bytes(raw)
+    TunnelResponse {
+        status,
+        headers: [
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Content-Length", "${body.len()}"),
+        ],
+        body,
+    }
+}
+
+/// Looks up a header value case-insensitively on a `TunnelRequest`.
+pub fn TunnelRequest.header(req: TunnelRequest, name: str) -> Option<str> {
+    let target = ascii_lower_str(name)
+    for pair in req.headers {
+        let (k, v) = pair
+        if ascii_lower_str(k) == target {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Embeddable Blood effect service for handling tunneled HTTP traffic directly in-process
+/// with zero reverse-proxy hop and zero sidecar daemon.
+pub shareable service OriginHandler {
+    fn handle(req: TunnelRequest) -> TunnelResponse;
+}
+
+/// Built-in default handler used when running in reverse-proxy mode (`DispatchMode.ReverseProxy`).
+pub layer NoopOriginHandler: OriginHandler {
+    fn handle(_req: TunnelRequest) -> TunnelResponse {
+        TunnelResponse.status_text(502u16, "no in-process OriginHandler configured\n")
+    }
+}
+
+/// Selects whether tunnel traffic is reverse-proxied through `IngressConfig` or dispatched
+/// directly to an in-process `OriginHandler` layer.
+@derive(Copy, Eq, Show)
+pub enum DispatchMode {
+    ReverseProxy,
+    InProcessHandler,
+}
+
+/// Edge IP version preference (`--edge-ip-version auto|4|6`).
+@derive(Copy, Eq, Show)
+pub enum EdgeIpVersion {
+    Auto,
+    V4,
+    V6,
+}
+
+pub fn parse_edge_ip_version(s: str) -> Option<EdgeIpVersion> {
+    let low = ascii_lower_str(s.trim())
+    if low == "" || low == "auto" { return .Some(EdgeIpVersion.Auto) }
+    if low == "4" || low == "ipv4" || low == "v4" { return .Some(EdgeIpVersion.V4) }
+    if low == "6" || low == "ipv6" || low == "v6" { return .Some(EdgeIpVersion.V6) }
+    .None
+}
+
+/// Runtime log verbosity (`--loglevel debug|info|warn|error`).
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Silent,
+}
+
+pub fn parse_log_level(s: str) -> Option<LogLevel> {
+    let low = ascii_lower_str(s.trim())
+    if low == "debug" { return .Some(LogLevel.Debug) }
+    if low == "" || low == "info" { return .Some(LogLevel.Info) }
+    if low == "warn" || low == "warning" { return .Some(LogLevel.Warn) }
+    if low == "error" || low == "fatal" { return .Some(LogLevel.Error) }
+    if low == "silent" || low == "quiet" || low == "none" { return .Some(LogLevel.Silent) }
+    .None
+}
+
+pub fn LogLevel.rank(l: LogLevel) -> u8 {
+    match l {
+        .Debug => 0u8,
+        .Info => 1u8,
+        .Warn => 2u8,
+        .Error => 3u8,
+        .Silent => 4u8,
+    }
+}
+
+/// Escapes a string for safe inclusion inside a JSON string literal.
+pub fn json_escape_str(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len + 16u64)
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            let hi = (b >> 4u8) & 0x0fu8
+            let lo = b & 0x0fu8
+            out.push_str("\\u00")
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    try { std.bytes.to_str(out.view_of())? } catch { _ => "" }
+}
+
+/// Formats a single operational log line in either JSON (`--output json`) or human text format.
+pub fn format_log_line(
+    level: LogLevel,
+    tag: str,
+    msg: str,
+    json_logs: bool,
+    use_color: bool,
+    ts_rfc3339: str,
+) -> str {
+    if json_logs {
+        let lvl_j = match level {
+            .Debug => "debug",
+            .Info => "info",
+            .Warn => "warn",
+            .Error => "error",
+            .Silent => "silent",
+        }
+        let e_tag = json_escape_str(tag)
+        let e_msg = json_escape_str(msg)
+        let e_ts = json_escape_str(ts_rfc3339)
+        return "{\"time\":\"${e_ts}\",\"level\":\"${lvl_j}\",\"component\":\"${e_tag}\",\"message\":\"${e_msg}\"}"
+    }
+    if use_color {
+        let lvl_s = match level {
+            .Debug => "\x1b[90mDBG\x1b[0m",
+            .Info => "\x1b[38;2;220;31;58mINF\x1b[0m",
+            .Warn => "\x1b[33mWRN\x1b[0m",
+            .Error => "\x1b[1;31mERR\x1b[0m",
+            .Silent => "",
+        }
+        return "${lvl_s} \x1b[90m${tag}\x1b[0m ${msg}"
+    }
+    let lvl_s = match level {
+        .Debug => "DBG",
+        .Info => "INF",
+        .Warn => "WRN",
+        .Error => "ERR",
+        .Silent => "",
+    }
+    "${lvl_s} ${tag} ${msg}"
+}
+
+/// Top-level configuration for `run_tunnel` / `run_with_handler` / `run_proxy`.
+pub struct TunnelConfig {
+    pub creds: TunnelCredentials,
+    pub ha_connections: u8,
+    pub dispatch_mode: DispatchMode,
+    pub fallback_ingress: IngressConfig,
+    pub ca_pem_path: str,
+    pub metrics_addr: str,
+    pub quiet: bool,
+    pub log_level: LogLevel,
+    pub use_color: bool,
+    /// Emit structured JSON logs (`--output json`, `TUNNEL_LOG_OUTPUT=json`).
+    pub json_logs: bool,
+    /// Optional local YAML config file path for zero-downtime `SIGHUP` ingress reloads.
+    pub config_file_path: str,
+    /// Optional Cloudflare edge region (e.g. `"us"` for FedRAMP/US-only edges).
+    pub edge_region: str,
+    /// Edge IP version preference (`Auto`, `V4`, `V6`).
+    pub edge_ip_version: EdgeIpVersion,
+    /// Graceful drain window after unregistering on `SIGINT`/`SIGTERM` (default: 30_000 ms).
+    pub grace_period_ms: u64,
+    /// Optional explicit edge pool override (used by tests or custom edge IPs).
+    pub edge_override: Option<EdgePool>,
+    /// Optional TLS trust store PEM override (defaults to `CF_ROOT_CAS_PEM`).
+    pub edge_ca_pem: str,
+    /// Optional TLS SNI override (defaults to `"h2.cftunnel.com"`).
+    pub edge_sni: str,
+}
+
+pub fn TunnelConfig.new(move creds: TunnelCredentials, move fallback_ingress: IngressConfig) -> TunnelConfig {
+    TunnelConfig {
+        creds,
+        ha_connections: 4u8,
+        dispatch_mode: DispatchMode.ReverseProxy,
+        fallback_ingress,
+        ca_pem_path: "",
+        metrics_addr: "",
+        quiet: false,
+        log_level: LogLevel.Info,
+        use_color: false,
+        json_logs: false,
+        config_file_path: "",
+        edge_region: "",
+        edge_ip_version: EdgeIpVersion.Auto,
+        grace_period_ms: 30_000u64,
+        edge_override: .None,
+        edge_ca_pem: "",
+        edge_sni: "",
+    }
+}
+
+pub fn TunnelConfig.for_handler(move creds: TunnelCredentials) -> TunnelConfig {
+    TunnelConfig {
+        creds,
+        ha_connections: 4u8,
+        dispatch_mode: DispatchMode.InProcessHandler,
+        fallback_ingress: IngressConfig { version: 0u64, rules: [] },
+        ca_pem_path: "",
+        metrics_addr: "",
+        quiet: false,
+        log_level: LogLevel.Info,
+        use_color: false,
+        json_logs: false,
+        config_file_path: "",
+        edge_region: "",
+        edge_ip_version: EdgeIpVersion.Auto,
+        grace_period_ms: 30_000u64,
+        edge_override: .None,
+        edge_ca_pem: "",
+        edge_sni: "",
+    }
+}
+
+/// Lock-free atomic metrics shared across all HA connection workers and the Prometheus endpoint.
+pub struct TunnelAtomics {
+    pub shutdown: std.sync.Atomic<u32>,
+    pub force_shutdown: std.sync.Atomic<u32>,
+    pub conn0_registered: std.sync.Atomic<u32>,
+    pub ha_connections: std.sync.Atomic<u64>,
+    pub requests_total: std.sync.Atomic<u64>,
+    pub active_streams: std.sync.Atomic<i64>,
+    pub websockets_total: std.sync.Atomic<u64>,
+    pub tcp_streams_total: std.sync.Atomic<u64>,
+    pub upstream_errors_total: std.sync.Atomic<u64>,
+    pub upstream_pool_hits_total: std.sync.Atomic<u64>,
+    pub upstream_pool_idle: std.sync.Atomic<i64>,
+    pub config_version: std.sync.Atomic<u64>,
+    pub config_reloads_total: std.sync.Atomic<u64>,
+    pub bytes_tx_total: std.sync.Atomic<u64>,
+    pub bytes_rx_total: std.sync.Atomic<u64>,
+}
+
+pub fn TunnelAtomics.new() -> TunnelAtomics {
+    TunnelAtomics {
+        shutdown: std.sync.Atomic.new(0u32),
+        force_shutdown: std.sync.Atomic.new(0u32),
+        conn0_registered: std.sync.Atomic.new(0u32),
+        ha_connections: std.sync.Atomic.new(0u64),
+        requests_total: std.sync.Atomic.new(0u64),
+        active_streams: std.sync.Atomic.new(0i64),
+        websockets_total: std.sync.Atomic.new(0u64),
+        tcp_streams_total: std.sync.Atomic.new(0u64),
+        upstream_errors_total: std.sync.Atomic.new(0u64),
+        upstream_pool_hits_total: std.sync.Atomic.new(0u64),
+        upstream_pool_idle: std.sync.Atomic.new(0i64),
+        config_version: std.sync.Atomic.new(0u64),
+        config_reloads_total: std.sync.Atomic.new(0u64),
+        bytes_tx_total: std.sync.Atomic.new(0u64),
+        bytes_rx_total: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Shared runtime handle for supervising HA connections, hot-reloading ingress rules,
+/// exposing live metrics, and triggering instant graceful shutdown.
+pub struct TunnelRuntime {
+    pub atomics: std.sync.Shared<TunnelAtomics>,
+    pub ingress: std.sync.Shared<std.sync.Mutex<IngressConfig>>,
+    pub wakers: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Waker>>>,
+    pub dispatch_mode: DispatchMode,
+    pub ca_pem_path: str,
+    pub quiet: bool,
+    pub log_level: LogLevel,
+    pub use_color: bool,
+    pub json_logs: bool,
+    pub config_file_path: str,
+    pub grace_period_ms: u64,
+    pub start_mono_ns: u64,
+}
+
+pub fn TunnelRuntime.new(
+    move initial_ingress: IngressConfig,
+    dispatch_mode: DispatchMode,
+    ca_pem_path: str,
+    quiet: bool,
+    start_mono_ns: u64,
+) -> TunnelRuntime {
+    TunnelRuntime {
+        atomics: std.sync.Shared.new(TunnelAtomics.new()),
+        ingress: std.sync.Shared.new(std.sync.Mutex.new(move initial_ingress)),
+        wakers: std.sync.Shared.new(std.sync.Mutex.new([])),
+        dispatch_mode,
+        ca_pem_path: ca_pem_path.clone(),
+        quiet,
+        log_level: if quiet { LogLevel.Silent } else { LogLevel.Info },
+        use_color: false,
+        json_logs: false,
+        config_file_path: "",
+        grace_period_ms: 30_000u64,
+        start_mono_ns,
+    }
+}
+
+pub fn TunnelRuntime.new_configured(
+    move initial_ingress: IngressConfig,
+    dispatch_mode: DispatchMode,
+    ca_pem_path: str,
+    quiet: bool,
+    log_level: LogLevel,
+    use_color: bool,
+    json_logs: bool,
+    config_file_path: str,
+    grace_period_ms: u64,
+    start_mono_ns: u64,
+) -> TunnelRuntime {
+    let eff_level = if quiet { LogLevel.Silent } else { log_level }
+    TunnelRuntime {
+        atomics: std.sync.Shared.new(TunnelAtomics.new()),
+        ingress: std.sync.Shared.new(std.sync.Mutex.new(move initial_ingress)),
+        wakers: std.sync.Shared.new(std.sync.Mutex.new([])),
+        dispatch_mode,
+        ca_pem_path: ca_pem_path.clone(),
+        quiet: eff_level is LogLevel.Silent,
+        log_level: eff_level,
+        use_color: use_color && !json_logs,
+        json_logs,
+        config_file_path: config_file_path.clone(),
+        grace_period_ms,
+        start_mono_ns,
+    }
+}
+
+pub fn TunnelRuntime.share(rt: TunnelRuntime) -> TunnelRuntime {
+    TunnelRuntime {
+        atomics: std.sync.Shared.share(rt.atomics),
+        ingress: std.sync.Shared.share(rt.ingress),
+        wakers: std.sync.Shared.share(rt.wakers),
+        dispatch_mode: rt.dispatch_mode,
+        ca_pem_path: rt.ca_pem_path.clone(),
+        quiet: rt.quiet,
+        log_level: rt.log_level,
+        use_color: rt.use_color,
+        json_logs: rt.json_logs,
+        config_file_path: rt.config_file_path.clone(),
+        grace_period_ms: rt.grace_period_ms,
+        start_mono_ns: rt.start_mono_ns,
+    }
+}
+
+/// Releases `TunnelRuntime` references cleanly (consumes linear `Waker`s if last holder).
+pub fn TunnelRuntime.drop(move rt: TunnelRuntime) {
+    std.sync.Shared.release(move rt.atomics)
+    std.sync.Shared.release_mutex(move rt.ingress)
+    std.sync.Shared.release_mutex_with(move rt.wakers) { move ws =>
+        for w in move ws {
+            std.sys.Waker.release(move w)
+        }
+    }
+}
+
+pub fn TunnelRuntime.logs_at(rt: TunnelRuntime, level: LogLevel) -> bool {
+    !rt.quiet && level.rank() >= rt.log_level.rank()
+}
+
+pub fn TunnelRuntime.log(rt: TunnelRuntime, level: LogLevel, tag: str, msg: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !rt.logs_at(level) { return }
+    let ts = if rt.json_logs { std.time.format_rfc3339(std.sys.Clock.wall()) } else { "" }
+    std.sys.Stdio.eprintln(format_log_line(level, tag, msg, rt.json_logs, rt.use_color, ts))
+}
+
+pub fn TunnelRuntime.is_shutdown(rt: TunnelRuntime) -> bool {
+    std.sync.Shared.with(rt.atomics, { a =>
+        std.sync.Atomic.load(a.shutdown, std.sync.Ordering.Acquire) != 0u32
+    })
+}
+
+pub fn TunnelRuntime.is_force_shutdown(rt: TunnelRuntime) -> bool {
+    std.sync.Shared.with(rt.atomics, { a =>
+        std.sync.Atomic.load(a.force_shutdown, std.sync.Ordering.Acquire) != 0u32
+    })
+}
+
+/// Signals all HA workers and wakes their poll loops immediately for graceful unregister & drain.
+pub fn TunnelRuntime.request_shutdown(rt: TunnelRuntime) {
+    std.sync.Shared.with(rt.atomics, { a =>
+        std.sync.Atomic.store(a.shutdown, 1u32, std.sync.Ordering.Release)
+    })
+    std.sync.Shared.with(rt.wakers, { m =>
+        std.sync.Mutex.with(m, { ws =>
+            for w in ws { w.wake() }
+        })
+    })
+}
+
+/// Forces immediate termination without waiting for remaining grace-period streams.
+pub fn TunnelRuntime.request_force_shutdown(rt: TunnelRuntime) {
+    std.sync.Shared.with(rt.atomics, { a =>
+        std.sync.Atomic.store(a.shutdown, 1u32, std.sync.Ordering.Release)
+        std.sync.Atomic.store(a.force_shutdown, 1u32, std.sync.Ordering.Release)
+    })
+    std.sync.Shared.with(rt.wakers, { m =>
+        std.sync.Mutex.with(m, { ws =>
+            for w in ws { w.wake() }
+        })
+    })
+}
+
+/// Registers a worker's `Waker` so shutdown signals wake it with zero poll latency.
+pub fn TunnelRuntime.register_waker(rt: TunnelRuntime, w: std.sys.Waker) {
+    std.sync.Shared.with(rt.wakers, { m =>
+        std.sync.Mutex.with(m, { mut ws => ws.push(w.share()) })
+    })
+}
+
+/// Releases all registered wakers once all workers have exited.
+pub fn TunnelRuntime.clear_wakers(rt: TunnelRuntime) {
+    let old: Vec<std.sys.Waker> = std.sync.Shared.with(rt.wakers, { m =>
+        std.sync.Mutex.with(m, { mut ws => std.mem.replace(mut ws, []) })
+    })
+    for w in move old {
+        std.sys.Waker.release(move w)
+    }
+}
+
+/// Atomically installs a new remote `IngressConfig` pushed by Cloudflare Edge.
+pub fn TunnelRuntime.apply_ingress(rt: TunnelRuntime, cfg: IngressConfig) {
+    let ver = cfg.version
+    if cfg.rules.len() > 0u64 {
+        std.sync.Shared.with(rt.ingress, { m =>
+            std.sync.Mutex.with(m, { mut cur =>
+                cur.version = cfg.version
+                cur.rules = cfg.rules.clone()
+            })
+        })
+    }
+    std.sync.Shared.with(rt.atomics, { a =>
+        std.sync.Atomic.store(a.config_version, ver, std.sync.Ordering.Release)
+    })
+}
+
+/// Atomically installs local ingress rules reloaded via `SIGHUP` without clobbering `config_version`.
+pub fn TunnelRuntime.apply_local_ingress(rt: TunnelRuntime, cfg: IngressConfig) {
+    if cfg.rules.len() > 0u64 {
+        std.sync.Shared.with(rt.ingress, { m =>
+            std.sync.Mutex.with(m, { mut cur =>
+                cur.rules = cfg.rules.clone()
+            })
+        })
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.config_reloads_total, 1u64, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+/// Resolves the active route for `(host, path)` under the current ingress table.
+pub fn TunnelRuntime.resolve_route(rt: TunnelRuntime, host: str, path: str) -> Option<ResolvedRoute> {
+    std.sync.Shared.with(rt.ingress, { m =>
+        std.sync.Mutex.with(m, { cur => cur.resolve(host, path) })
+    })
+}
+
+/// Builds a synthetic `hello_world` HTML page (standard `cloudflared` built-in test service).
+pub fn build_hello_world_response(host: str, path: str) -> TunnelResponse {
+    let body_txt = "<!doctype html><html><head><meta charset=\"utf-8\"><title>veind</title></head><body style=\"background:#08080a;color:#f4f4f5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:580px;margin:64px auto;padding:0 24px;line-height:1.6\"><h1 style=\"color:#dc1f3a;letter-spacing:0.06em;margin-bottom:8px\">VEIND</h1><p>tunnel active. routed over pure-Blood TLS 1.3 + HTTP/2.</p><p style=\"color:#a1a1aa\">host: <span style=\"color:#f4f4f5\">${host}</span><br>path: <span style=\"color:#f4f4f5\">${path}</span></p></body></html>\n"
+    TunnelResponse.ok_html(body_txt)
+}

@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            blood_asset: blood-0.0.28-linux-x86_64.tar.gz
+            target: x86_64-unknown-linux-musl
+            musl: true
+          - os: ubuntu-24.04-arm
+            blood_asset: blood-0.0.28-linux-arm64.tar.gz
+            target: aarch64-unknown-linux-musl
+            musl: true
+          - os: macos-15
+            blood_asset: blood-0.0.28-macos-arm64.tar.gz
+            target: aarch64-apple-darwin
+            musl: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies (Linux)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_asset }}" \
+            | tar -xz -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Prepare Alpine musl sysroot (Linux)
+        if: matrix.musl
+        run: |
+          mkdir -p "$RUNNER_TEMP/musl-sysroot"
+          docker run --rm -v "$RUNNER_TEMP/musl-sysroot:/out" alpine:3.21 sh -c \
+            'apk add --no-cache musl-dev libunwind-static compiler-rt >/dev/null && cp -a /usr /out/'
+          cat > "$RUNNER_TEMP/musl-clang" <<'EOF'
+          #!/bin/sh
+          exec clang -fuse-ld=lld "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/musl-clang"
+
+      - name: Run check & test
+        run: |
+          blood check
+          blood test
+
+      - name: Build static musl release binary (Linux)
+        if: matrix.musl
+        run: |
+          mkdir -p dist
+          export BLOOD_CC="$RUNNER_TEMP/musl-clang"
+          export BLOOD_MUSL_SYSROOT="$RUNNER_TEMP/musl-sysroot"
+          blood build --release --opt 3 --lto full --target "${{ matrix.target }}" -o "dist/veind"
+          llvm-strip dist/veind
+          file dist/veind
+          file dist/veind | grep -qi "statically linked"
+          ls -lh dist/veind
+          ./dist/veind version
+
+      - name: Build native release binary (macOS)
+        if: "!matrix.musl"
+        run: |
+          mkdir -p dist
+          blood build --release --opt 3 --lto full -o "dist/veind"
+          strip dist/veind
+          codesign -s - -f dist/veind
+          ls -lh dist/veind
+          ./dist/veind version
+
+      - name: Package tarball
+        run: |
+          mkdir -p release-artifacts
+          tar -C dist -czf "release-artifacts/veind-${{ matrix.target }}.tar.gz" veind
+          cp dist/veind "release-artifacts/veind-${{ matrix.target }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veind-${{ matrix.target }}
+          path: release-artifacts/*
+
+  publish-release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          mkdir -p publish
+          cp artifacts/*.tar.gz publish/
+          cp scripts/install.sh publish/install.sh
+          (cd publish && sha256sum veind-*.tar.gz install.sh > SHA256SUMS.txt)
+          cat publish/SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          files: |
+            publish/veind-*.tar.gz
+            publish/install.sh
+            publish/SHA256SUMS.txt
+
+  publish-container:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux musl binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Stage multi-arch binaries
+        run: |
+          mkdir -p dist/linux/amd64 dist/linux/arm64
+          cp artifacts/veind-x86_64-unknown-linux-musl dist/linux/amd64/veind
+          cp artifacts/veind-aarch64-unknown-linux-musl dist/linux/arm64/veind
+          chmod +x dist/linux/amd64/veind dist/linux/arm64/veind
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch scratch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: multiarch
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

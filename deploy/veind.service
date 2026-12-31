@@ -1,0 +1,33 @@
+[Unit]
+Description=veind Cloudflare Tunnel daemon
+Documentation=https://github.com/Ciphore/veind
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/veind run --config /etc/veind/config.yml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+KillSignal=SIGTERM
+TimeoutStopSec=35s
+
+# Hardening — veind only makes outbound TCP:7844 connections and dials local origins.
+DynamicUser=true
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+MemoryMax=32M
+LimitNOFILE=4096
+
+# Load credentials from /etc/veind without exposing secrets in process args.
+ReadOnlyPaths=/etc/veind
+EnvironmentFile=-/etc/veind/veind.env
+
+[Install]
+WantedBy=multi-user.target

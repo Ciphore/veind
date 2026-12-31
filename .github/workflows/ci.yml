@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  check-and-test:
+    name: check, test & release build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            blood_asset: blood-0.0.28-linux-x86_64.tar.gz
+          - os: macos-15
+            blood_asset: blood-0.0.28-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_asset }}" \
+            | tar -xz -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Run blood check & blood test
+        run: |
+          blood --version
+          blood check
+          blood test
+
+      - name: Build release binary & smoke-test CLI
+        run: |
+          blood build --release --opt 3 --lto full -o dist/veind
+          strip dist/veind || true
+          if [ "$(uname -s)" = "Darwin" ]; then codesign -s - -f dist/veind; fi
+          ls -lh dist/veind
+          ./dist/veind version
+          ./dist/veind tunnel ingress validate -c deploy/config.example.yml
+          ./dist/veind tunnel ingress rule https://api.example.com/v1/users -c deploy/config.example.yml

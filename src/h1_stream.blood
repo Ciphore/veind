@@ -1,0 +1,494 @@
+namespace veind
+
+// Incremental streaming HTTP/1.1 client serializer & response parser.
+//
+// Designed for zero-buffering reverse proxying with full HTTP/1.1 keep-alive connection reuse:
+// - Streams SSE (`text/event-stream`), chunked responses, and large downloads straight into
+//   HTTP/2 `DATA` frames as chunks arrive from the upstream socket.
+// - Handles `100 Continue` informational responses, `101 Switching Protocols` WebSocket upgrades
+//   without swallowing trailing frame bytes, and chunked trailer terminators (`0\r\n\r\n`) so
+//   pooled keep-alive sockets return cleanly aligned for the next request.
+
+/// Serializes an HTTP/1.1 request head for forwarding to a local origin.
+/// When `body_len_known` is `Some(n)`, writes `Content-Length: n` (if `n > 0` or POST/PUT/PATCH);
+/// when `None` (streaming request body), writes `Transfer-Encoding: chunked`.
+pub fn serialize_http1_request(
+    method: str,
+    raw_path: str,
+    base_path: str,
+    host_header: str,
+    headers: Vec<(str, str)>,
+    is_websocket: bool,
+    body_len_known: Option<u64>,
+    keep_alive: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let target = if base_path.len == 0u64 {
+        if raw_path.len == 0u64 { "/" } else { raw_path.clone() }
+    } else if raw_path.len == 0u64 || raw_path == "/" {
+        "${base_path}/"
+    } else if raw_path.starts_with("/") {
+        "${base_path}${raw_path}"
+    } else {
+        "${base_path}/${raw_path}"
+    }
+
+    out.push_str("${method} ${target} HTTP/1.1\r\n")
+    out.push_str("Host: ${host_header}\r\n")
+
+    let has_upgrade = false
+    for pair in headers {
+        let (name, val) = pair
+        let low = ascii_lower_str(name)
+        if low == "host" || low == "transfer-encoding" || low == "content-length" || low == "keep-alive" || low == "proxy-connection" || low == "te" {
+            continue
+        }
+        if low == "connection" {
+            continue
+        }
+        if low == "upgrade" {
+            has_upgrade = true
+        }
+        out.push_str("${name}: ${val}\r\n")
+    }
+
+    if is_websocket {
+        out.push_str("Connection: Upgrade\r\n")
+        if !has_upgrade {
+            out.push_str("Upgrade: websocket\r\n")
+        }
+    } else {
+        if keep_alive {
+            out.push_str("Connection: keep-alive\r\n")
+        } else {
+            out.push_str("Connection: close\r\n")
+        }
+        match body_len_known {
+            .Some(n) => {
+                if n > 0u64 || method == "POST" || method == "PUT" || method == "PATCH" {
+                    out.push_str("Content-Length: ${n}\r\n")
+                }
+            }
+            .None => {
+                out.push_str("Transfer-Encoding: chunked\r\n")
+            }
+        }
+    }
+    out.push_str("\r\n")
+}
+
+/// Appends one HTTP/1.1 chunked-encoded frame to `out`.
+pub fn append_http1_chunk(chunk: [u8], mut out: std.bytes.Bytes) {
+    if chunk.len == 0u64 { return }
+    out.push_str(format_hex_u64(chunk.len))
+    out.push_str("\r\n")
+    out.push_bytes(chunk)
+    out.push_str("\r\n")
+}
+
+/// Appends the HTTP/1.1 final zero-length chunk terminator.
+pub fn append_http1_chunk_end(mut out: std.bytes.Bytes) {
+    out.push_str("0\r\n\r\n")
+}
+
+priv fn format_hex_u64(n: u64) -> str {
+    if n == 0u64 { return "0" }
+    let digits = b"0123456789abcdef"
+    let tmp: [u8; 16] = [0u8; 16]
+    let len: u64 = 0u64
+    let v = n
+    while v > 0u64 {
+        tmp[len] = digits[v & 15u64]
+        v = v >> 4
+        len += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "0" }
+}
+
+// ---------- Incremental HTTP/1.1 Response Parser ----------
+
+@derive(Copy, Eq, Show)
+pub enum H1BodyMode {
+    Head,
+    Fixed,
+    ChunkSize,
+    ChunkData,
+    ChunkCrlf,
+    ChunkTrail,
+    UntilEof,
+    UpgradeRaw,
+    Done,
+    Error,
+}
+
+pub struct H1RespHead {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub is_upgrade: bool,
+    pub no_body: bool,
+    pub keep_alive: bool,
+}
+
+pub enum H1RespEvent {
+    NeedMore,
+    Head { head: H1RespHead },
+    Data { bytes: Vec<u8> },
+    End,
+    Error { msg: str },
+}
+
+pub struct H1RespParser {
+    pub mode: H1BodyMode,
+    pub req_is_head: bool,
+    pub remaining: u64,
+    pub can_reuse: bool,
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn H1RespParser.new(req_is_head: bool) -> H1RespParser {
+    H1RespParser {
+        mode: H1BodyMode.Head,
+        req_is_head,
+        remaining: 0u64,
+        can_reuse: false,
+        buf: std.bytes.Bytes.with_capacity(8_192u64),
+    }
+}
+
+pub fn H1RespParser.feed(mut p: H1RespParser, chunk: [u8]) {
+    if chunk.len > 0u64 {
+        p.buf.push_bytes(chunk)
+    }
+}
+
+priv fn consume_front(mut b: std.bytes.Bytes, n: u64) {
+    let total = b.len()
+    if n == 0u64 { return }
+    if n >= total {
+        b.clear()
+        return
+    }
+    let rem = total - n
+    let tmp: Vec<u8> = Vec.with_capacity(rem)
+    tmp.push_bytes(b.view_of()[n .. total])
+    b.clear()
+    b.push_bytes(tmp.view_of())
+}
+
+priv fn find_crlf_slice(v: [u8], start: u64) -> Option<u64> {
+    if v.len < start + 2u64 { return .None }
+    let i = start
+    while i + 1u64 < v.len {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_hdr_delim(v: [u8]) -> Option<u64> {
+    if v.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < v.len {
+        if v[i] == 13u8 && v[i + 1u64] == 10u8 && v[i + 2u64] == 13u8 && v[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses `HTTP/1.x NNN ...`, returning `(is_http11, status_code)`.
+priv fn parse_status_line(line: str) -> Option<(bool, u16)> {
+    let t = line.trim()
+    if !t.starts_with("HTTP/") { return .None }
+    let is_11 = t.starts_with("HTTP/1.1")
+    let sp: u64 = 0u64
+    while sp < t.len && t.byte(sp) != 32u8 { sp += 1u64 }
+    while sp < t.len && t.byte(sp) == 32u8 { sp += 1u64 }
+    if sp + 3u64 > t.len { return .None }
+    let code_s = t[sp .. sp + 3u64]
+    let code = try { std.num.parse_u64(code_s)? } catch { _ => return .None }
+    if code < 100u64 || code > 599u64 { return .None }
+    .Some((is_11, code.to_u16()))
+}
+
+/// Advances the parser by one event. Call in a loop until `NeedMore`, `End`, or `Error`.
+pub fn H1RespParser.next(mut p: H1RespParser) -> H1RespEvent {
+    loop {
+        match p.mode {
+            H1BodyMode.Done => return H1RespEvent.End,
+            H1BodyMode.Error => return H1RespEvent.Error { msg: "parser already failed" },
+            H1BodyMode.Head => {
+                let v = p.buf.view_of()
+                if v.len > 65_536u64 {
+                    p.mode = H1BodyMode.Error
+                    p.can_reuse = false
+                    return H1RespEvent.Error { msg: "upstream HTTP response headers exceed 64 KiB" }
+                }
+                let .Some(hend) = find_hdr_delim(v) else {
+                    return H1RespEvent.NeedMore
+                }
+                let head_str = try { std.bytes.to_str(v[0u64 .. hend])? } catch {
+                    std.Malformed { .. } => {
+                        p.mode = H1BodyMode.Error
+                        p.can_reuse = false
+                        return H1RespEvent.Error { msg: "non-UTF8 upstream HTTP headers" }
+                    }
+                }
+                consume_front(mut p.buf, hend + 4u64)
+
+                let status: u16 = 0u16
+                let is_http11 = true
+                let headers: Vec<(str, str)> = []
+                let is_chunked = false
+                let content_len: Option<u64> = .None
+                let conn_close = false
+                let conn_keep_alive = false
+                let first = true
+                for raw_line in head_str.lines() {
+                    let line = raw_line.trim()
+                    if first {
+                        first = false
+                        match parse_status_line(line) {
+                            .Some((v11, c)) => {
+                                is_http11 = v11
+                                status = c
+                            }
+                            .None => {
+                                p.mode = H1BodyMode.Error
+                                p.can_reuse = false
+                                return H1RespEvent.Error { msg: "malformed upstream HTTP status line" }
+                            }
+                        }
+                        continue
+                    }
+                    if line.len == 0u64 { continue }
+                    let colon: Option<u64> = .None
+                    let ci: u64 = 0u64
+                    while ci < line.len {
+                        if line.byte(ci) == 58u8 { colon = .Some(ci); break }
+                        ci += 1u64
+                    }
+                    match colon {
+                        .Some(pos) => {
+                            let name = line[0u64 .. pos].trim()
+                            let val = line[pos + 1u64 .. line.len].trim()
+                            let low = ascii_lower_str(name)
+                            if low == "transfer-encoding" && ascii_lower_str(val).contains("chunked") {
+                                is_chunked = true
+                            } else if low == "content-length" {
+                                let cl_opt: Option<u64> = try std.num.parse_u64(val)
+                                match cl_opt {
+                                    .Some(cl) => content_len = .Some(cl),
+                                    .None => ()
+                                }
+                            } else if low == "connection" {
+                                let vlow = ascii_lower_str(val)
+                                if vlow.contains("close") { conn_close = true }
+                                if vlow.contains("keep-alive") { conn_keep_alive = true }
+                            }
+                            headers.push((name, val))
+                        }
+                        .None => ()
+                    }
+                }
+
+                // Skip interim 1xx responses (e.g. 100 Continue, 103 Early Hints), except 101 Upgrade.
+                if status >= 100u16 && status < 200u16 && status != 101u16 {
+                    continue
+                }
+
+                if status == 101u16 {
+                    p.mode = H1BodyMode.UpgradeRaw
+                    p.can_reuse = false
+                    return H1RespEvent.Head {
+                        head: H1RespHead { status, headers, is_upgrade: true, no_body: false, keep_alive: false },
+                    }
+                }
+
+                let keep_alive = if conn_close { false } else if is_http11 { true } else { conn_keep_alive }
+
+                let no_body = p.req_is_head || status == 204u16 || status == 304u16
+                if no_body {
+                    p.mode = H1BodyMode.Done
+                    p.can_reuse = keep_alive
+                    return H1RespEvent.Head {
+                        head: H1RespHead { status, headers, is_upgrade: false, no_body: true, keep_alive },
+                    }
+                }
+
+                if is_chunked {
+                    p.mode = H1BodyMode.ChunkSize
+                    p.can_reuse = keep_alive
+                } else {
+                    match content_len {
+                        .Some(cl) => {
+                            if cl == 0u64 {
+                                p.mode = H1BodyMode.Done
+                                p.can_reuse = keep_alive
+                                return H1RespEvent.Head {
+                                    head: H1RespHead { status, headers, is_upgrade: false, no_body: true, keep_alive },
+                                }
+                            }
+                            p.remaining = cl
+                            p.mode = H1BodyMode.Fixed
+                            p.can_reuse = keep_alive
+                        }
+                        .None => {
+                            p.mode = H1BodyMode.UntilEof
+                            p.can_reuse = false
+                            keep_alive = false
+                        }
+                    }
+                }
+                return H1RespEvent.Head {
+                    head: H1RespHead { status, headers, is_upgrade: false, no_body: false, keep_alive },
+                }
+            }
+            H1BodyMode.Fixed => {
+                if p.remaining == 0u64 {
+                    p.mode = H1BodyMode.Done
+                    return H1RespEvent.End
+                }
+                let avail = p.buf.len()
+                if avail == 0u64 { return H1RespEvent.NeedMore }
+                let take = if avail < p.remaining { avail } else { p.remaining }
+                let out: Vec<u8> = Vec.with_capacity(take)
+                out.push_bytes(p.buf.view_of()[0u64 .. take])
+                consume_front(mut p.buf, take)
+                p.remaining -= take
+                if p.remaining == 0u64 {
+                    p.mode = H1BodyMode.Done
+                }
+                return H1RespEvent.Data { bytes: out }
+            }
+            H1BodyMode.ChunkSize => {
+                let v = p.buf.view_of()
+                let .Some(eol) = find_crlf_slice(v, 0u64) else {
+                    if v.len > 4_096u64 {
+                        p.mode = H1BodyMode.Error
+                        p.can_reuse = false
+                        return H1RespEvent.Error { msg: "chunk size line too long" }
+                    }
+                    return H1RespEvent.NeedMore
+                }
+                let hex_end = eol
+                let k: u64 = 0u64
+                while k < eol {
+                    if v[k] == 59u8 || v[k] == 32u8 || v[k] == 9u8 {
+                        hex_end = k
+                        break
+                    }
+                    k += 1u64
+                }
+                if hex_end == 0u64 {
+                    p.mode = H1BodyMode.Error
+                    p.can_reuse = false
+                    return H1RespEvent.Error { msg: "empty chunk size" }
+                }
+                let sz: u64 = 0u64
+                let h: u64 = 0u64
+                while h < hex_end {
+                    let .Some(nib) = std.enc.hex_nibble(v[h]) else {
+                        p.mode = H1BodyMode.Error
+                        p.can_reuse = false
+                        return H1RespEvent.Error { msg: "invalid hex in chunk size" }
+                    }
+                    sz = (sz << 4) | nib.to_u64()
+                    h += 1u64
+                }
+                consume_front(mut p.buf, eol + 2u64)
+                if sz == 0u64 {
+                    p.mode = H1BodyMode.ChunkTrail
+                    continue
+                }
+                p.remaining = sz
+                p.mode = H1BodyMode.ChunkData
+                continue
+            }
+            H1BodyMode.ChunkData => {
+                if p.remaining == 0u64 {
+                    p.mode = H1BodyMode.ChunkCrlf
+                    continue
+                }
+                let avail = p.buf.len()
+                if avail == 0u64 { return H1RespEvent.NeedMore }
+                let take = if avail < p.remaining { avail } else { p.remaining }
+                let out: Vec<u8> = Vec.with_capacity(take)
+                out.push_bytes(p.buf.view_of()[0u64 .. take])
+                consume_front(mut p.buf, take)
+                p.remaining -= take
+                if p.remaining == 0u64 {
+                    p.mode = H1BodyMode.ChunkCrlf
+                }
+                return H1RespEvent.Data { bytes: out }
+            }
+            H1BodyMode.ChunkCrlf => {
+                if p.buf.len() < 2u64 { return H1RespEvent.NeedMore }
+                let v = p.buf.view_of()
+                if v[0] != 13u8 || v[1] != 10u8 {
+                    p.mode = H1BodyMode.Error
+                    p.can_reuse = false
+                    return H1RespEvent.Error { msg: "missing CRLF after chunk" }
+                }
+                consume_front(mut p.buf, 2u64)
+                p.mode = H1BodyMode.ChunkSize
+                continue
+            }
+            H1BodyMode.ChunkTrail => {
+                // Consume optional trailer header lines until the terminating empty `\r\n`.
+                let v = p.buf.view_of()
+                let .Some(eol) = find_crlf_slice(v, 0u64) else {
+                    if v.len > 16_384u64 {
+                        p.mode = H1BodyMode.Error
+                        p.can_reuse = false
+                        return H1RespEvent.Error { msg: "chunked trailer too large" }
+                    }
+                    return H1RespEvent.NeedMore
+                }
+                consume_front(mut p.buf, eol + 2u64)
+                if eol == 0u64 {
+                    p.mode = H1BodyMode.Done
+                    return H1RespEvent.End
+                }
+                continue
+            }
+            H1BodyMode.UntilEof | H1BodyMode.UpgradeRaw => {
+                let avail = p.buf.len()
+                if avail == 0u64 { return H1RespEvent.NeedMore }
+                let out: Vec<u8> = Vec.with_capacity(avail)
+                out.push_bytes(p.buf.view_of())
+                p.buf.clear()
+                return H1RespEvent.Data { bytes: out }
+            }
+        }
+    }
+}
+
+/// Signals upstream socket EOF to the parser; returns true if EOF represents clean stream end.
+pub fn H1RespParser.on_eof(mut p: H1RespParser) -> bool {
+    p.can_reuse = false
+    match p.mode {
+        H1BodyMode.Done | H1BodyMode.UntilEof | H1BodyMode.UpgradeRaw => {
+            p.mode = H1BodyMode.Done
+            true
+        }
+        H1BodyMode.ChunkTrail => {
+            // Some minimal origins omit the final CRLF after `0\r\n` right before closing.
+            p.mode = H1BodyMode.Done
+            true
+        }
+        _ => {
+            p.mode = H1BodyMode.Error
+            false
+        }
+    }
+}

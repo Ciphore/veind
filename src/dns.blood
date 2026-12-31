@@ -1,0 +1,503 @@
+namespace veind
+
+// Pure-Blood RFC 1035 DNS SRV + A/AAAA resolver (UDP with TCP fallback) for
+// Cloudflare Tunnel edge discovery (`_v2-origintunneld._tcp.argotunnel.com`),
+// supporting `--region` (e.g. `us`) and `--edge-ip-version` (`auto`, `4`, `6`).
+
+pub const DNS_TYPE_A: u16 = 1u16
+pub const DNS_TYPE_AAAA: u16 = 28u16
+pub const DNS_TYPE_SRV: u16 = 33u16
+pub const DNS_CLASS_IN: u16 = 1u16
+
+@derive(Eq, Show)
+pub struct SrvRecord {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    pub target: str,
+}
+
+@derive(Eq, Show)
+pub struct EdgeTarget {
+    pub ip: str,
+    pub port: u16,
+    pub zone: u8,
+}
+
+pub struct EdgePool {
+    pub region1: Vec<EdgeTarget>,
+    pub region2: Vec<EdgeTarget>,
+}
+
+/// Returns the SRV hostname for an optional region/endpoint prefix (e.g. `"us"`).
+pub fn srv_name_for(region_or_endpoint: str) -> str {
+    let r = region_or_endpoint.trim()
+    if r.len == 0u64 {
+        "_v2-origintunneld._tcp.argotunnel.com"
+    } else {
+        "_${r}-v2-origintunneld._tcp.argotunnel.com"
+    }
+}
+
+/// Parses nameserver IPs from `/etc/resolv.conf` text, falling back to `1.1.1.1` / `8.8.8.8`.
+pub fn parse_resolv_conf(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.len == 0u64 || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("nameserver") {
+            let rest = line[10u64 .. line.len].trim()
+            if rest.len > 0u64 {
+                let end = rest.len
+                let i: u64 = 0u64
+                while i < rest.len {
+                    let b = rest.byte(i)
+                    if b == 32u8 || b == 9u8 || b == 35u8 || b == 59u8 {
+                        end = i
+                        break
+                    }
+                    i += 1u64
+                }
+                let ns = rest[0u64 .. end].trim()
+                if ns.len > 0u64 {
+                    out.push(ns.clone())
+                }
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        out.push("1.1.1.1")
+        out.push("8.8.8.8")
+    }
+    out
+}
+
+/// Encodes an RFC 1035 DNS query packet (RD=1, QDCOUNT=1).
+pub fn build_dns_query(id: u16, name: str, qtype: u16) -> Vec<u8> fails { TunnelError } {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100u16) // RD=1
+    b.push_u16_be(1u16)      // QDCOUNT
+    b.push_u16_be(0u16)      // ANCOUNT
+    b.push_u16_be(0u16)      // NSCOUNT
+    b.push_u16_be(0u16)      // ARCOUNT
+    let trimmed = name.trim()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= trimmed.len {
+        if i == trimmed.len || trimmed.byte(i) == 46u8 {
+            let lab_len = i - start
+            if lab_len > 63u64 {
+                fail TunnelError.Dns { msg: "DNS label exceeds 63 bytes" }
+            }
+            if lab_len > 0u64 {
+                b.push_byte(lab_len.to_u8())
+                let j = start
+                while j < i {
+                    b.push_byte(trimmed.byte(j))
+                    j += 1u64
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    b.push_byte(0u8)
+    b.push_u16_be(qtype)
+    b.push_u16_be(DNS_CLASS_IN)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_u16_be(pkt: [u8], off: u64) -> u16 fails { TunnelError } {
+    if off + 2u64 > pkt.len {
+        fail TunnelError.Dns { msg: "DNS truncated u16" }
+    }
+    (pkt[off].to_u16() << 8) | pkt[off + 1u64].to_u16()
+}
+
+priv fn read_dns_name(pkt: [u8], start_off: u64) -> (str, u64) fails { TunnelError } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let cur = start_off
+    let next_off = start_off
+    let jumped = false
+    let jumps: u64 = 0u64
+    loop {
+        if cur >= pkt.len {
+            fail TunnelError.Dns { msg: "DNS name truncated" }
+        }
+        let len_b = pkt[cur]
+        if len_b == 0u8 {
+            if !jumped { next_off = cur + 1u64 }
+            break
+        }
+        if (len_b & 0xc0u8) == 0xc0u8 {
+            if cur + 2u64 > pkt.len {
+                fail TunnelError.Dns { msg: "DNS compression ptr truncated" }
+            }
+            let ptr = (((len_b & 0x3fu8).to_u64()) << 8) | pkt[cur + 1u64].to_u64()
+            if !jumped {
+                next_off = cur + 2u64
+                jumped = true
+            }
+            jumps += 1u64
+            if jumps > 16u64 || ptr >= pkt.len {
+                fail TunnelError.Dns { msg: "DNS compression loop or OOB" }
+            }
+            cur = ptr
+            continue
+        }
+        if (len_b & 0xc0u8) != 0u8 {
+            fail TunnelError.Dns { msg: "DNS invalid label prefix" }
+        }
+        let lab = len_b.to_u64()
+        if cur + 1u64 + lab > pkt.len {
+            fail TunnelError.Dns { msg: "DNS label truncated" }
+        }
+        if out.len() > 0u64 {
+            out.push_byte(46u8) // '.'
+        }
+        out.push_bytes(pkt[cur + 1u64 .. cur + 1u64 + lab])
+        cur += 1u64 + lab
+        if !jumped { next_off = cur }
+    }
+    let name = try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+    (name, next_off)
+}
+
+/// Parses DNS answer records, returning `(truncated, srv_records, ip_strings)`.
+pub fn parse_dns_response(pkt: [u8], expected_id: u16) -> (bool, Vec<SrvRecord>, Vec<str>) fails { TunnelError } {
+    if pkt.len < 12u64 {
+        fail TunnelError.Dns { msg: "DNS header too short" }
+    }
+    let id = read_u16_be(pkt, 0u64)?
+    if id != expected_id {
+        fail TunnelError.Dns { msg: "DNS transaction ID mismatch" }
+    }
+    let flags = read_u16_be(pkt, 2u64)?
+    let tc = (flags & 0x0200u16) != 0u16
+    let rcode = flags & 0x000fu16
+    if rcode != 0u16 {
+        return (tc, [], [])
+    }
+    let qdcount = read_u16_be(pkt, 4u64)?.to_u64()
+    let ancount = read_u16_be(pkt, 6u64)?.to_u64()
+    let off: u64 = 12u64
+    let qi: u64 = 0u64
+    while qi < qdcount {
+        let (_, n_off) = read_dns_name(pkt, off)?
+        off = n_off + 4u64
+        if off > pkt.len {
+            fail TunnelError.Dns { msg: "DNS question truncated" }
+        }
+        qi += 1u64
+    }
+    let srvs: Vec<SrvRecord> = []
+    let ips: Vec<str> = []
+    let ai: u64 = 0u64
+    while ai < ancount {
+        let (_, n_off) = read_dns_name(pkt, off)?
+        if n_off + 10u64 > pkt.len {
+            fail TunnelError.Dns { msg: "DNS answer header truncated" }
+        }
+        let rtype = read_u16_be(pkt, n_off)?
+        let rclass = read_u16_be(pkt, n_off + 2u64)?
+        let rdlen = read_u16_be(pkt, n_off + 8u64)?.to_u64()
+        let rdata = n_off + 10u64
+        if rdata + rdlen > pkt.len {
+            fail TunnelError.Dns { msg: "DNS rdata truncated" }
+        }
+        if rclass == DNS_CLASS_IN {
+            if rtype == DNS_TYPE_SRV && rdlen >= 7u64 {
+                let priority = read_u16_be(pkt, rdata)?
+                let weight = read_u16_be(pkt, rdata + 2u64)?
+                let port = read_u16_be(pkt, rdata + 4u64)?
+                let (target, _) = read_dns_name(pkt, rdata + 6u64)?
+                if target.len > 0u64 && port > 0u16 {
+                    srvs.push(SrvRecord { priority, weight, port, target })
+                }
+            } else if rtype == DNS_TYPE_A && rdlen == 4u64 {
+                let oct: [u8; 4] = [pkt[rdata], pkt[rdata + 1u64], pkt[rdata + 2u64], pkt[rdata + 3u64]]
+                ips.push(std.sys.format_ipv4(oct))
+            } else if rtype == DNS_TYPE_AAAA && rdlen == 16u64 {
+                let b16: [u8; 16] = [0u8; 16]
+                let k: u64 = 0u64
+                while k < 16u64 {
+                    b16[k] = pkt[rdata + k]
+                    k += 1u64
+                }
+                ips.push(std.sys.format_ipv6(b16))
+            }
+        }
+        off = rdata + rdlen
+        ai += 1u64
+    }
+    (tc, srvs, ips)
+}
+
+priv fn random_tx_id() -> u16 needs { std.sys.Random } {
+    try {
+        let bs = std.sys.Random.bytes(2u64)?
+        (bs[0].to_u16() << 8) | bs[1].to_u16()
+    } catch {
+        _ => 0x4242u16,
+    }
+}
+
+priv fn dns_query_udp(ns: str, query: [u8], tx_id: u16) -> (bool, Vec<SrvRecord>, Vec<str>) needs { std.sys.Net, std.sys.Poll } fails { TunnelError } {
+    let addr = try { std.sys.SocketAddr.parse_ip(ns, 53u16)? } catch {
+        _ => fail TunnelError.Dns { msg: "bad nameserver IP" },
+    }
+    let fd = try { std.sys.dial_udp(addr)? } catch {
+        _ => fail TunnelError.Dns { msg: "UDP socket failed" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.send(fd, query)? } catch {
+        _ => fail TunnelError.Dns { msg: "UDP send failed" },
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => fail TunnelError.Dns { msg: "Poll.open failed" },
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        _ => fail TunnelError.Dns { msg: "Poll.register failed" },
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(2_500_000_000u64))? } catch {
+        _ => fail TunnelError.Dns { msg: "Poll.wait failed" },
+    }
+    if n_ev == 0u64 {
+        fail TunnelError.Dns { msg: "UDP DNS timeout" }
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, 4096u64)? } catch {
+        _ => fail TunnelError.Dns { msg: "UDP recv failed" },
+    }
+    if n == 0u64 {
+        fail TunnelError.Dns { msg: "empty UDP DNS reply" }
+    }
+    parse_dns_response(rx.view_of(), tx_id)?
+}
+
+priv fn dns_query_tcp(ns: str, query: [u8], tx_id: u16) -> (bool, Vec<SrvRecord>, Vec<str>) needs { std.sys.Net, std.sys.Poll } fails { TunnelError } {
+    let addr = try { std.sys.SocketAddr.parse_ip(ns, 53u16)? } catch {
+        _ => fail TunnelError.Dns { msg: "bad nameserver IP" },
+    }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))? } catch {
+        _ => fail TunnelError.Dns { msg: "TCP DNS connect failed" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let framed = std.bytes.Bytes.with_capacity(query.len + 2u64)
+    framed.push_u16_be(query.len.to_u16())
+    framed.push_bytes(query)
+    try { std.sys.Net.send(fd, framed.view_of())? } catch {
+        _ => fail TunnelError.Dns { msg: "TCP DNS send failed" },
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => fail TunnelError.Dns { msg: "Poll.open failed" },
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        _ => fail TunnelError.Dns { msg: "Poll.register failed" },
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let need: u64 = 2u64
+    let loops: u64 = 0u64
+    while rx.len() < need && loops < 16u64 {
+        loops += 1u64
+        let evs: Vec<std.sys.PollEvent> = []
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(3_000_000_000u64))? } catch {
+            _ => fail TunnelError.Dns { msg: "TCP DNS poll failed" },
+        }
+        if n_ev == 0u64 {
+            fail TunnelError.Dns { msg: "TCP DNS timeout" }
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 4096u64)? } catch {
+            _ => fail TunnelError.Dns { msg: "TCP DNS recv failed" },
+        }
+        if n == 0u64 { break }
+        if rx.len() >= 2u64 && need == 2u64 {
+            need = 2u64 + read_u16_be(rx.view_of(), 0u64)?.to_u64()
+        }
+    }
+    if rx.len() < need || need <= 2u64 {
+        fail TunnelError.Dns { msg: "TCP DNS reply truncated" }
+    }
+    let v = rx.view_of()
+    parse_dns_response(v[2u64 .. need], tx_id)?
+}
+
+priv fn dns_query_any(nameservers: Vec<str>, name: str, qtype: u16) -> (Vec<SrvRecord>, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let tx_id = random_tx_id()
+    let query = try { build_dns_query(tx_id, name, qtype)? } catch { _ => return ([], []) }
+    for ns in nameservers {
+        match try dns_query_udp(ns, query.view_of(), tx_id) {
+            .Ok((tc, srvs, ips)) => {
+                if !tc && (srvs.len() > 0u64 || ips.len() > 0u64) {
+                    return (srvs, ips)
+                }
+                if tc {
+                    match try dns_query_tcp(ns, query.view_of(), tx_id) {
+                        .Ok((_, t_srvs, t_ips)) => {
+                            if t_srvs.len() > 0u64 || t_ips.len() > 0u64 {
+                                return (t_srvs, t_ips)
+                            }
+                        }
+                        .Err(_) => ()
+                    }
+                }
+            }
+            .Err(_) => ()
+        }
+        match try dns_query_tcp(ns, query.view_of(), tx_id) {
+            .Ok((_, t_srvs, t_ips)) => {
+                if t_srvs.len() > 0u64 || t_ips.len() > 0u64 {
+                    return (t_srvs, t_ips)
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    ([], [])
+}
+
+priv fn push_unique_edge(mut dst: Vec<EdgeTarget>, ip: str, port: u16, zone: u8) {
+    for e in dst {
+        if e.ip == ip && e.port == port { return }
+    }
+    dst.push(EdgeTarget { ip: ip.clone(), port, zone })
+}
+
+priv fn fallback_edge_pool_v4() -> EdgePool {
+    let r1: Vec<EdgeTarget> = [
+        EdgeTarget { ip: "198.41.192.67", port: 7844u16, zone: 1u8 },
+        EdgeTarget { ip: "198.41.192.107", port: 7844u16, zone: 1u8 },
+        EdgeTarget { ip: "198.41.192.7", port: 7844u16, zone: 1u8 },
+        EdgeTarget { ip: "198.41.192.27", port: 7844u16, zone: 1u8 },
+    ]
+    let r2: Vec<EdgeTarget> = [
+        EdgeTarget { ip: "198.41.200.43", port: 7844u16, zone: 2u8 },
+        EdgeTarget { ip: "198.41.200.13", port: 7844u16, zone: 2u8 },
+        EdgeTarget { ip: "198.41.200.53", port: 7844u16, zone: 2u8 },
+        EdgeTarget { ip: "198.41.200.63", port: 7844u16, zone: 2u8 },
+    ]
+    EdgePool { region1: r1, region2: r2 }
+}
+
+priv fn fallback_edge_pool_v6() -> EdgePool {
+    let r1: Vec<EdgeTarget> = [
+        EdgeTarget { ip: "2606:4700:a0::1", port: 7844u16, zone: 1u8 },
+        EdgeTarget { ip: "2606:4700:a0::2", port: 7844u16, zone: 1u8 },
+        EdgeTarget { ip: "2606:4700:a0::3", port: 7844u16, zone: 1u8 },
+        EdgeTarget { ip: "2606:4700:a0::4", port: 7844u16, zone: 1u8 },
+    ]
+    let r2: Vec<EdgeTarget> = [
+        EdgeTarget { ip: "2606:4700:a8::1", port: 7844u16, zone: 2u8 },
+        EdgeTarget { ip: "2606:4700:a8::2", port: 7844u16, zone: 2u8 },
+        EdgeTarget { ip: "2606:4700:a8::3", port: 7844u16, zone: 2u8 },
+        EdgeTarget { ip: "2606:4700:a8::4", port: 7844u16, zone: 2u8 },
+    ]
+    EdgePool { region1: r1, region2: r2 }
+}
+
+priv fn resolve_host_for_ip_ver(nameservers: Vec<str>, host: str, ip_ver: EdgeIpVersion) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match ip_ver {
+        EdgeIpVersion.V4 => {
+            let (_, ips) = dns_query_any(nameservers, host, DNS_TYPE_A)
+            ips
+        }
+        EdgeIpVersion.V6 => {
+            let (_, ips) = dns_query_any(nameservers, host, DNS_TYPE_AAAA)
+            ips
+        }
+        EdgeIpVersion.Auto => {
+            let (_, v4_ips) = dns_query_any(nameservers, host, DNS_TYPE_A)
+            if v4_ips.len() > 0u64 { return v4_ips }
+            let (_, v6_ips) = dns_query_any(nameservers, host, DNS_TYPE_AAAA)
+            v6_ips
+        }
+    }
+}
+
+/// Discovers Cloudflare Tunnel edge IPs split into region1 and region2, honoring `ip_ver`.
+pub fn discover_edges_with_ip_version(region_or_endpoint: str, ip_ver: EdgeIpVersion) -> EdgePool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let resolv = try { std.sys.Fs.read_text("/etc/resolv.conf")? } catch { _ => "" }
+    let nameservers = parse_resolv_conf(resolv)
+    if ip_ver is EdgeIpVersion.V6 {
+        let has_cf6 = false
+        for ns in nameservers { if ns == "2606:4700:4700::1111" { has_cf6 = true } }
+        if !has_cf6 { nameservers.push("2606:4700:4700::1111") }
+    } else {
+        let has_cf = false
+        for ns in nameservers { if ns == "1.1.1.1" { has_cf = true } }
+        if !has_cf { nameservers.push("1.1.1.1") }
+    }
+
+    let r1: Vec<EdgeTarget> = []
+    let r2: Vec<EdgeTarget> = []
+    let reg_trim = region_or_endpoint.trim()
+
+    let srv_host = srv_name_for(reg_trim)
+    let (srvs, _) = dns_query_any(nameservers, srv_host, DNS_TYPE_SRV)
+    if srvs.len() >= 2u64 {
+        let idx: u64 = 0u64
+        for s in srvs {
+            let reg: u8 = if s.target.contains("region2") {
+                2u8
+            } else if s.target.contains("region1") {
+                1u8
+            } else if (idx % 2u64) == 0u64 {
+                1u8
+            } else {
+                2u8
+            }
+            let ips = resolve_host_for_ip_ver(nameservers, s.target, ip_ver)
+            for ip in ips {
+                if reg == 1u8 { push_unique_edge(mut r1, ip, s.port, 1u8) }
+                else { push_unique_edge(mut r2, ip, s.port, 2u8) }
+            }
+            idx += 1u64
+        }
+    }
+
+    let r1_host = if reg_trim.len > 0u64 { "region1.${reg_trim}.v2.argotunnel.com" } else { "region1.v2.argotunnel.com" }
+    let r2_host = if reg_trim.len > 0u64 { "region2.${reg_trim}.v2.argotunnel.com" } else { "region2.v2.argotunnel.com" }
+
+    if r1.len() == 0u64 {
+        let ips1 = resolve_host_for_ip_ver(nameservers, r1_host, ip_ver)
+        for ip in ips1 { push_unique_edge(mut r1, ip, 7844u16, 1u8) }
+    }
+    if r2.len() == 0u64 {
+        let ips2 = resolve_host_for_ip_ver(nameservers, r2_host, ip_ver)
+        for ip in ips2 { push_unique_edge(mut r2, ip, 7844u16, 2u8) }
+    }
+
+    let fb = if ip_ver is EdgeIpVersion.V6 { fallback_edge_pool_v6() } else { fallback_edge_pool_v4() }
+    if r1.len() == 0u64 { r1 = fb.region1 }
+    if r2.len() == 0u64 { r2 = fb.region2 }
+    EdgePool { region1: r1, region2: r2 }
+}
+
+/// Discovers Cloudflare Tunnel edge IPs using `EdgeIpVersion.Auto`.
+pub fn discover_edges(region_or_endpoint: str) -> EdgePool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    discover_edges_with_ip_version(region_or_endpoint, EdgeIpVersion.Auto)
+}
+
+/// Selects an edge target for HA connection `conn_index` with `attempt` rotation (used for `EDUPCONN`).
+pub fn EdgePool.pick(pool: EdgePool, conn_index: u8, attempt: u64) -> EdgeTarget {
+    let use_r1 = (conn_index % 2u8) == 0u8
+    let list = if use_r1 { pool.region1 } else { pool.region2 }
+    if list.len() == 0u64 {
+        let other = if use_r1 { pool.region2 } else { pool.region1 }
+        if other.len() == 0u64 {
+            return EdgeTarget { ip: "198.41.192.67", port: 7844u16, zone: 1u8 }
+        }
+        return other[((conn_index.to_u64() / 2u64) + attempt) % other.len()].clone()
+    }
+    list[((conn_index.to_u64() / 2u64) + attempt) % list.len()].clone()
+}

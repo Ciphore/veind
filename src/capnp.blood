@@ -1,0 +1,709 @@
+namespace veind
+
+/// Clean-room Cap'n Proto RPC encoder & decoder for Cloudflare Tunnel's
+/// `RegistrationServer` control stream (wire-compatible with `cloudflared` 2026.11.2
+/// `rpc.capnp` / `tunnelrpc.capnp`).
+pub const REGISTRATION_SERVER_INTERFACE_ID: u64 = 0xf716_95ec_7fe8_5497u64
+pub const METHOD_REGISTER_CONNECTION: u16 = 0u16
+pub const METHOD_UNREGISTER_CONNECTION: u16 = 1u16
+
+pub const CONNECTOR_VERSION: [u8; 15] = b"2026.11.2-veind"
+
+pub fn connector_arch_bytes() -> [u8] {
+    if std.os.linux() {
+        match std.os.host_cpu() {
+            std.os.CpuArch.Aarch64 => b"linux_arm64",
+            std.os.CpuArch.X86_64 => b"linux_amd64",
+        }
+    } else if std.os.macos() {
+        match std.os.host_cpu() {
+            std.os.CpuArch.Aarch64 => b"darwin_arm64",
+            std.os.CpuArch.X86_64 => b"darwin_amd64",
+        }
+    } else {
+        b"linux_amd64"
+    }
+}
+
+priv fn capnp_struct_ptr(ptr_word: u64, target_word: u64, data_words: u16, ptr_words: u16) -> u64 {
+    let off: i64 = target_word.to_i64() - (ptr_word.to_i64() + 1i64)
+    let off_bits: u64 = (off.to_u64() & 0x3fff_ffffu64) << 2
+    off_bits | (data_words.to_u64() << 32) | (ptr_words.to_u64() << 48)
+}
+
+priv fn capnp_list_ptr(ptr_word: u64, target_word: u64, elem_size: u64, elem_count: u64) -> u64 {
+    let off: i64 = target_word.to_i64() - (ptr_word.to_i64() + 1i64)
+    let off_bits: u64 = (off.to_u64() & 0x3fff_ffffu64) << 2
+    1u64 | off_bits | ((elem_size & 7u64) << 32) | ((elem_count & 0x1fff_ffffu64) << 35)
+}
+
+priv fn capnp_put_u64(mut seg: std.bytes.Bytes, word: u64, v: u64) {
+    let off: u64 = word * 8u64
+    seg.set(off + 0u64, (v & 0xffu64).to_u8())
+    seg.set(off + 1u64, ((v >> 8) & 0xffu64).to_u8())
+    seg.set(off + 2u64, ((v >> 16) & 0xffu64).to_u8())
+    seg.set(off + 3u64, ((v >> 24) & 0xffu64).to_u8())
+    seg.set(off + 4u64, ((v >> 32) & 0xffu64).to_u8())
+    seg.set(off + 5u64, ((v >> 40) & 0xffu64).to_u8())
+    seg.set(off + 6u64, ((v >> 48) & 0xffu64).to_u8())
+    seg.set(off + 7u64, ((v >> 56) & 0xffu64).to_u8())
+}
+
+priv fn capnp_put_u32(mut seg: std.bytes.Bytes, byte_off: u64, v: u32) {
+    seg.set(byte_off + 0u64, (v & 0xffu32).to_u8())
+    seg.set(byte_off + 1u64, ((v >> 8) & 0xffu32).to_u8())
+    seg.set(byte_off + 2u64, ((v >> 16) & 0xffu32).to_u8())
+    seg.set(byte_off + 3u64, ((v >> 24) & 0xffu32).to_u8())
+}
+
+priv fn capnp_put_u16(mut seg: std.bytes.Bytes, byte_off: u64, v: u16) {
+    seg.set(byte_off + 0u64, (v & 0xffu16).to_u8())
+    seg.set(byte_off + 1u64, ((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn capnp_alloc_words(mut seg: std.bytes.Bytes, words: u64) -> u64 {
+    let start: u64 = seg.len() / 8u64
+    let i: u64 = 0u64
+    while i < words {
+        seg.push_u64_le(0u64)
+        i += 1u64
+    }
+    start
+}
+
+priv fn capnp_write_data(mut seg: std.bytes.Bytes, ptr_word: u64, data: [u8]) {
+    let words: u64 = (data.len + 7u64) / 8u64
+    let start: u64 = capnp_alloc_words(mut seg, words)
+    let base: u64 = start * 8u64
+    let i: u64 = 0u64
+    while i < data.len {
+        seg.set(base + i, data[i])
+        i += 1u64
+    }
+    capnp_put_u64(mut seg, ptr_word, capnp_list_ptr(ptr_word, start, 2u64, data.len))
+}
+
+priv fn capnp_write_text(mut seg: std.bytes.Bytes, ptr_word: u64, s: [u8]) {
+    let total: u64 = s.len + 1u64
+    let words: u64 = (total + 7u64) / 8u64
+    let start: u64 = capnp_alloc_words(mut seg, words)
+    let base: u64 = start * 8u64
+    let i: u64 = 0u64
+    while i < s.len {
+        seg.set(base + i, s[i])
+        i += 1u64
+    }
+    capnp_put_u64(mut seg, ptr_word, capnp_list_ptr(ptr_word, start, 2u64, total))
+}
+
+priv fn capnp_frame_single(seg: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let words: u32 = (seg.len() / 8u64).to_u32()
+    out.push_u32_le(0u32)
+    out.push_u32_le(words)
+    out.push_bytes(seg.view_of())
+}
+
+pub fn encode_bootstrap(question_id: u32, mut out: std.bytes.Bytes) {
+    let seg = std.bytes.Bytes.with_capacity(40u64)
+    let _root = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let bs = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 8u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, bs, 1u16, 1u16))
+    capnp_put_u32(mut seg, bs * 8u64, question_id)
+    capnp_frame_single(seg, mut out)
+}
+
+/// `releaseResultCaps` defaults to `true` in rpc.capnp, so `false` sets wire bit 32 = 1.
+pub fn encode_finish(question_id: u32, release_result_caps: bool, mut out: std.bytes.Bytes) {
+    let seg = std.bytes.Bytes.with_capacity(32u64)
+    let _root = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let fin = capnp_alloc_words(mut seg, 1u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 4u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, fin, 1u16, 0u16))
+    capnp_put_u32(mut seg, fin * 8u64, question_id)
+    let wire_bit: u8 = if release_result_caps { 0u8 } else { 1u8 }
+    seg.set(fin * 8u64 + 4u64, wire_bit)
+    capnp_frame_single(seg, mut out)
+}
+
+priv fn capnp_begin_call(
+    question_id: u32,
+    target_question_id: u32,
+    interface_id: u64,
+    method_id: u16,
+) -> (std.bytes.Bytes, u64) {
+    let seg = std.bytes.Bytes.with_capacity(256u64)
+    let _root = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let call = capnp_alloc_words(mut seg, 6u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 2u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, call, 3u16, 3u16))
+    capnp_put_u32(mut seg, call * 8u64, question_id)
+    capnp_put_u16(mut seg, call * 8u64 + 4u64, method_id)
+    capnp_put_u16(mut seg, call * 8u64 + 6u64, 0u16)
+    capnp_put_u64(mut seg, call + 1u64, interface_id)
+    let tgt = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, call + 3u64, capnp_struct_ptr(call + 3u64, tgt, 1u16, 1u16))
+    capnp_put_u16(mut seg, tgt * 8u64 + 4u64, 1u16)
+    let pa = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, tgt + 1u64, capnp_struct_ptr(tgt + 1u64, pa, 1u16, 1u16))
+    capnp_put_u32(mut seg, pa * 8u64, target_question_id)
+    let payload = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, call + 4u64, capnp_struct_ptr(call + 4u64, payload, 0u16, 2u16))
+    (seg, payload)
+}
+
+pub fn encode_register_connection(
+    question_id: u32,
+    bootstrap_question_id: u32,
+    account_tag: [u8],
+    tunnel_secret: [u8],
+    tunnel_id: [u8; 16],
+    conn_index: u8,
+    client_id: [u8; 16],
+    version: [u8],
+    arch: [u8],
+    origin_local_ip: [u8],
+    num_previous_attempts: u8,
+    mut out: std.bytes.Bytes,
+) {
+    let (seg, content_ptr) = capnp_begin_call(
+        question_id,
+        bootstrap_question_id,
+        REGISTRATION_SERVER_INTERFACE_ID,
+        METHOD_REGISTER_CONNECTION,
+    )
+    let params = capnp_alloc_words(mut seg, 4u64)
+    capnp_put_u64(mut seg, content_ptr, capnp_struct_ptr(content_ptr, params, 1u16, 3u16))
+    seg.set(params * 8u64, conn_index)
+
+    let auth = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, params + 1u64, capnp_struct_ptr(params + 1u64, auth, 0u16, 2u16))
+    capnp_write_text(mut seg, auth, account_tag)
+    capnp_write_data(mut seg, auth + 1u64, tunnel_secret)
+
+    capnp_write_data(mut seg, params + 2u64, tunnel_id)
+
+    let opts = capnp_alloc_words(mut seg, 3u64)
+    capnp_put_u64(mut seg, params + 3u64, capnp_struct_ptr(params + 3u64, opts, 1u16, 2u16))
+    seg.set(opts * 8u64 + 2u64, num_previous_attempts)
+
+    let ci = capnp_alloc_words(mut seg, 4u64)
+    capnp_put_u64(mut seg, opts + 1u64, capnp_struct_ptr(opts + 1u64, ci, 0u16, 4u16))
+    capnp_write_data(mut seg, ci, client_id)
+    capnp_write_text(mut seg, ci + 2u64, version)
+    capnp_write_text(mut seg, ci + 3u64, arch)
+
+    if origin_local_ip.len > 0u64 {
+        capnp_write_data(mut seg, opts + 2u64, origin_local_ip)
+    }
+    capnp_frame_single(seg, mut out)
+}
+
+priv fn capnp_begin_call_imported(
+    question_id: u32,
+    imported_cap: u32,
+    interface_id: u64,
+    method_id: u16,
+) -> (std.bytes.Bytes, u64) {
+    let seg = std.bytes.Bytes.with_capacity(128u64)
+    let _root = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let call = capnp_alloc_words(mut seg, 6u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 2u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, call, 3u16, 3u16))
+    capnp_put_u32(mut seg, call * 8u64, question_id)
+    capnp_put_u16(mut seg, call * 8u64 + 4u64, method_id)
+    capnp_put_u16(mut seg, call * 8u64 + 6u64, 0u16)
+    capnp_put_u64(mut seg, call + 1u64, interface_id)
+    let tgt = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, call + 3u64, capnp_struct_ptr(call + 3u64, tgt, 1u16, 1u16))
+    capnp_put_u32(mut seg, tgt * 8u64, imported_cap)
+    capnp_put_u16(mut seg, tgt * 8u64 + 4u64, 0u16)
+    let payload = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, call + 4u64, capnp_struct_ptr(call + 4u64, payload, 0u16, 2u16))
+    (seg, payload)
+}
+
+pub fn encode_unregister_connection(
+    question_id: u32,
+    bootstrap_question_id: u32,
+    mut out: std.bytes.Bytes,
+) {
+    let (seg, content_ptr) = capnp_begin_call(
+        question_id,
+        bootstrap_question_id,
+        REGISTRATION_SERVER_INTERFACE_ID,
+        METHOD_UNREGISTER_CONNECTION,
+    )
+    capnp_put_u64(mut seg, content_ptr, capnp_struct_ptr(content_ptr, content_ptr, 0u16, 0u16))
+    capnp_frame_single(seg, mut out)
+}
+
+/// Encodes `unregisterConnection` targeting the resolved `importedCap` export ID from
+/// `Return(Q_BOOTSTRAP).capTable[0]` (required once `Finish(Q_BOOTSTRAP)` retired the promise).
+pub fn encode_unregister_connection_imported(
+    question_id: u32,
+    imported_cap: u32,
+    mut out: std.bytes.Bytes,
+) {
+    let (seg, content_ptr) = capnp_begin_call_imported(
+        question_id,
+        imported_cap,
+        REGISTRATION_SERVER_INTERFACE_ID,
+        METHOD_UNREGISTER_CONNECTION,
+    )
+    capnp_put_u64(mut seg, content_ptr, capnp_struct_ptr(content_ptr, content_ptr, 0u16, 0u16))
+    capnp_frame_single(seg, mut out)
+}
+
+// ---------- Decoder ----------
+
+@derive(Eq, Show)
+pub enum RpcReturn {
+    Empty { answer_id: u32 },
+    BootstrapOk { answer_id: u32, export_id: u32 },
+    RegisterOk {
+        answer_id: u32,
+        uuid: [u8; 16],
+        location_name: str,
+        remotely_managed: bool,
+    },
+    RegisterErr {
+        answer_id: u32,
+        cause: str,
+        should_retry: bool,
+        retry_after_ns: i64,
+    },
+    Exception {
+        answer_id: u32,
+        reason: str,
+        kind: u16,
+    },
+    Canceled { answer_id: u32 },
+    Other { which: u16 },
+}
+
+@derive(Copy)
+priv struct CapnpStruct {
+    data_word: u64,
+    data_words: u64,
+    ptr_word: u64,
+    ptr_words: u64,
+}
+
+priv fn seg_u64(seg: [u8], word: u64) -> u64 fails { TunnelError } {
+    let off = word * 8u64
+    if off + 8u64 > seg.len {
+        fail TunnelError.Capnp { msg: "word out of bounds" }
+    }
+    std.bytes.load_u64_le(seg, off)
+}
+
+priv fn seg_u16(seg: [u8], byte_off: u64) -> u16 fails { TunnelError } {
+    if byte_off + 2u64 > seg.len {
+        fail TunnelError.Capnp { msg: "u16 out of bounds" }
+    }
+    std.bytes.load_u16_le(seg, byte_off)
+}
+
+priv fn seg_u32(seg: [u8], byte_off: u64) -> u32 fails { TunnelError } {
+    if byte_off + 4u64 > seg.len {
+        fail TunnelError.Capnp { msg: "u32 out of bounds" }
+    }
+    std.bytes.load_u32_le(seg, byte_off)
+}
+
+priv fn seg_i64(seg: [u8], byte_off: u64) -> i64 fails { TunnelError } {
+    if byte_off + 8u64 > seg.len {
+        fail TunnelError.Capnp { msg: "i64 out of bounds" }
+    }
+    std.bytes.load_u64_le(seg, byte_off).to_i64()
+}
+
+priv fn read_struct_ptr(seg: [u8], ptr_word: u64) -> Option<CapnpStruct> fails { TunnelError } {
+    let raw = seg_u64(seg, ptr_word)?
+    if raw == 0u64 { return .None }
+    let kind = raw & 3u64
+    if kind != 0u64 {
+        fail TunnelError.Capnp { msg: "expected struct pointer" }
+    }
+    let off_u = (raw >> 2) & 0x3fff_ffffu64
+    let off: i64 = if (off_u & 0x2000_0000u64) != 0u64 {
+        (off_u | 0xffff_ffff_c000_0000u64).to_i64()
+    } else {
+        off_u.to_i64()
+    }
+    let data_words = (raw >> 32) & 0xffffu64
+    let ptr_words = (raw >> 48) & 0xffffu64
+    let target_i = ptr_word.to_i64() + 1i64 + off
+    let seg_words = seg.len / 8u64
+    if target_i < 0i64 {
+        fail TunnelError.Capnp { msg: "struct pointer target negative" }
+    }
+    let target = target_i.to_u64()
+    if target + data_words + ptr_words > seg_words {
+        fail TunnelError.Capnp { msg: "struct pointer target out of bounds" }
+    }
+    .Some(CapnpStruct {
+        data_word: target,
+        data_words,
+        ptr_word: target + data_words,
+        ptr_words,
+    })
+}
+
+priv fn read_byte_list(seg: [u8], ptr_word: u64, is_text: bool) -> Vec<u8> fails { TunnelError } {
+    let raw = seg_u64(seg, ptr_word)?
+    if raw == 0u64 { return [] }
+    let kind = raw & 3u64
+    if kind != 1u64 {
+        fail TunnelError.Capnp { msg: "expected list pointer" }
+    }
+    let off_u = (raw >> 2) & 0x3fff_ffffu64
+    let off: i64 = if (off_u & 0x2000_0000u64) != 0u64 {
+        (off_u | 0xffff_ffff_c000_0000u64).to_i64()
+    } else {
+        off_u.to_i64()
+    }
+    let elem_size = (raw >> 32) & 7u64
+    let elem_count = (raw >> 35) & 0x1fff_ffffu64
+    if elem_size != 2u64 {
+        fail TunnelError.Capnp { msg: "expected byte list (elemSize=2)" }
+    }
+    let target_i = ptr_word.to_i64() + 1i64 + off
+    if target_i < 0i64 {
+        fail TunnelError.Capnp { msg: "list target negative" }
+    }
+    let base = target_i.to_u64() * 8u64
+    if base + elem_count > seg.len {
+        fail TunnelError.Capnp { msg: "list out of bounds" }
+    }
+    let n = elem_count
+    if is_text && n > 0u64 && seg[base + n - 1u64] == 0u8 {
+        n -= 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(seg[base .. base + n])
+    out
+}
+
+priv fn read_text(seg: [u8], ptr_word: u64) -> str fails { TunnelError } {
+    let bs = read_byte_list(seg, ptr_word, true)?
+    try { std.text.from_utf8(bs)? } catch { std.Malformed { .. } => "" }
+}
+
+/// Checks `buf` for a complete unpacked Cap'n Proto stream frame.
+/// If complete, consumes it from the front of `buf` and returns the raw frame bytes.
+pub fn capnp_try_take_frame(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> fails { TunnelError } {
+    let len = buf.len()
+    if len < 8u64 { return .None }
+    let view = buf.view_of()
+    let seg_count_m1 = std.bytes.load_u32_le(view, 0u64).to_u64()
+    if seg_count_m1 >= 16u64 {
+        fail TunnelError.Capnp { msg: "too many Cap'n Proto segments" }
+    }
+    let seg_count = seg_count_m1 + 1u64
+    let hdr_raw = (seg_count + 1u64) * 4u64
+    let hdr_len = (hdr_raw + 7u64) & ~7u64
+    if len < hdr_len { return .None }
+    let total_words: u64 = 0u64
+    let i: u64 = 0u64
+    while i < seg_count {
+        let sw = std.bytes.load_u32_le(view, 4u64 + i * 4u64).to_u64()
+        if sw > 131_072u64 {
+            fail TunnelError.Capnp { msg: "Cap'n Proto segment too large" }
+        }
+        total_words += sw
+        i += 1u64
+    }
+    let frame_len = hdr_len + total_words * 8u64
+    if len < frame_len { return .None }
+    let frame: Vec<u8> = Vec.with_capacity(frame_len)
+    frame.push_bytes(view[0u64 .. frame_len])
+    if frame_len == len {
+        buf.clear()
+    } else {
+        let rem = len - frame_len
+        let rest: Vec<u8> = Vec.with_capacity(rem)
+        rest.push_bytes(view[frame_len .. len])
+        buf.clear()
+        buf.push_bytes(rest.view_of())
+    }
+    .Some(move frame)
+}
+
+pub fn decode_rpc_return(frame: [u8]) -> RpcReturn fails { TunnelError } {
+    if frame.len < 8u64 {
+        fail TunnelError.Capnp { msg: "frame too short" }
+    }
+    let seg_count = std.bytes.load_u32_le(frame, 0u64).to_u64() + 1u64
+    let hdr_raw = (seg_count + 1u64) * 4u64
+    let hdr_len = (hdr_raw + 7u64) & ~7u64
+    let seg0_words = std.bytes.load_u32_le(frame, 4u64).to_u64()
+    let seg0_len = seg0_words * 8u64
+    if hdr_len + seg0_len > frame.len {
+        fail TunnelError.Capnp { msg: "segment 0 truncated" }
+    }
+    let seg = frame[hdr_len .. hdr_len + seg0_len]
+    let .Some(msg) = read_struct_ptr(seg, 0u64)? else {
+        fail TunnelError.Capnp { msg: "null Message root" }
+    }
+    if msg.data_words < 1u64 || msg.ptr_words < 1u64 {
+        fail TunnelError.Capnp { msg: "Message too small" }
+    }
+    let msg_which = seg_u16(seg, msg.data_word * 8u64)?
+    if msg_which != 3u16 {
+        return RpcReturn.Other { which: msg_which }
+    }
+    let .Some(ret) = read_struct_ptr(seg, msg.ptr_word)? else {
+        fail TunnelError.Capnp { msg: "null Return payload" }
+    }
+    if ret.data_words < 1u64 {
+        fail TunnelError.Capnp { msg: "Return too small" }
+    }
+    let answer_id = seg_u32(seg, ret.data_word * 8u64)?
+    let ret_which = seg_u16(seg, ret.data_word * 8u64 + 6u64)?
+    if ret_which == 2u16 {
+        return RpcReturn.Canceled { answer_id }
+    }
+    if ret_which == 1u16 {
+        if ret.ptr_words < 1u64 {
+            return RpcReturn.Exception { answer_id, reason: "exception", kind: 0u16 }
+        }
+        let .Some(exc) = read_struct_ptr(seg, ret.ptr_word)? else {
+            return RpcReturn.Exception { answer_id, reason: "exception", kind: 0u16 }
+        }
+        let kind = if exc.data_words >= 1u64 { seg_u16(seg, exc.data_word * 8u64 + 4u64)? } else { 0u16 }
+        let reason = if exc.ptr_words >= 1u64 { read_text(seg, exc.ptr_word)? } else { "" }
+        return RpcReturn.Exception { answer_id, reason, kind }
+    }
+    if ret_which != 0u16 {
+        return RpcReturn.Other { which: ret_which }
+    }
+    if ret.ptr_words < 1u64 {
+        return RpcReturn.Empty { answer_id }
+    }
+    let .Some(payload) = read_struct_ptr(seg, ret.ptr_word)? else {
+        return RpcReturn.Empty { answer_id }
+    }
+    if payload.ptr_words < 1u64 {
+        return RpcReturn.Empty { answer_id }
+    }
+    let content_opt = read_struct_ptr(seg, payload.ptr_word)?
+    let .Some(results) = content_opt else {
+        return RpcReturn.Empty { answer_id }
+    }
+    if results.ptr_words < 1u64 {
+        return RpcReturn.Empty { answer_id }
+    }
+    let .Some(resp) = read_struct_ptr(seg, results.ptr_word)? else {
+        return RpcReturn.Empty { answer_id }
+    }
+    if resp.data_words < 1u64 || resp.ptr_words < 1u64 {
+        return RpcReturn.Empty { answer_id }
+    }
+    let union_which = seg_u16(seg, resp.data_word * 8u64)?
+    if union_which == 0u16 {
+        let .Some(ce) = read_struct_ptr(seg, resp.ptr_word)? else {
+            return RpcReturn.RegisterErr { answer_id, cause: "unknown", should_retry: true, retry_after_ns: 0i64 }
+        }
+        let retry_after_ns = if ce.data_words >= 1u64 { seg_i64(seg, ce.data_word * 8u64)? } else { 0i64 }
+        let should_retry = if ce.data_words >= 2u64 { (seg[ce.data_word * 8u64 + 8u64] & 1u8) != 0u8 } else { false }
+        let cause = if ce.ptr_words >= 1u64 { read_text(seg, ce.ptr_word)? } else { "" }
+        return RpcReturn.RegisterErr { answer_id, cause, should_retry, retry_after_ns }
+    }
+    if union_which == 1u16 {
+        let .Some(cd) = read_struct_ptr(seg, resp.ptr_word)? else {
+            fail TunnelError.Capnp { msg: "null ConnectionDetails" }
+        }
+        let remotely_managed = if cd.data_words >= 1u64 { (seg[cd.data_word * 8u64] & 1u8) != 0u8 } else { false }
+        let uuid: [u8; 16] = [0u8; 16]
+        if cd.ptr_words >= 1u64 {
+            let ub = read_byte_list(seg, cd.ptr_word, false)?
+            let n = if ub.len() < 16u64 { ub.len() } else { 16u64 }
+            let i: u64 = 0u64
+            while i < n {
+                uuid[i] = ub[i]
+                i += 1u64
+            }
+        }
+        let location_name = if cd.ptr_words >= 2u64 { read_text(seg, cd.ptr_word + 1u64)? } else { "" }
+        return RpcReturn.RegisterOk { answer_id, uuid, location_name, remotely_managed }
+    }
+    RpcReturn.Other { which: union_which }
+}
+
+/// Decodes any RPC Return including Bootstrap Return (where Payload.content is a
+/// Cap'n Proto capability pointer, kind == 3, with capTable[0].senderHosted).
+pub fn decode_rpc_return_any(frame: [u8]) -> RpcReturn fails { TunnelError } {
+    if frame.len < 8u64 {
+        fail TunnelError.Capnp { msg: "frame too short" }
+    }
+    let seg_count = std.bytes.load_u32_le(frame, 0u64).to_u64() + 1u64
+    let hdr_raw = (seg_count + 1u64) * 4u64
+    let hdr_len = (hdr_raw + 7u64) & ~7u64
+    let seg0_words = std.bytes.load_u32_le(frame, 4u64).to_u64()
+    let seg0_len = seg0_words * 8u64
+    if hdr_len + seg0_len > frame.len {
+        fail TunnelError.Capnp { msg: "segment 0 truncated" }
+    }
+    let seg = frame[hdr_len .. hdr_len + seg0_len]
+    let .Some(msg) = read_struct_ptr(seg, 0u64)? else {
+        fail TunnelError.Capnp { msg: "null Message root" }
+    }
+    if msg.data_words < 1u64 || msg.ptr_words < 1u64 {
+        fail TunnelError.Capnp { msg: "Message too small" }
+    }
+    let msg_which = seg_u16(seg, msg.data_word * 8u64)?
+    if msg_which != 3u16 { return RpcReturn.Other { which: msg_which } }
+    let .Some(ret) = read_struct_ptr(seg, msg.ptr_word)? else {
+        fail TunnelError.Capnp { msg: "null Return" }
+    }
+    if ret.data_words < 1u64 { fail TunnelError.Capnp { msg: "Return too small" } }
+    let answer_id = seg_u32(seg, ret.data_word * 8u64)?
+    let ret_which = seg_u16(seg, ret.data_word * 8u64 + 6u64)?
+    if ret_which == 0u16 && ret.ptr_words >= 1u64 {
+        match read_struct_ptr(seg, ret.ptr_word)? {
+            .Some(payload) => {
+                if payload.ptr_words >= 1u64 {
+                    let raw_content = seg_u64(seg, payload.ptr_word)?
+                    if (raw_content & 3u64) == 3u64 {
+                        let cap_idx = (raw_content >> 32) & 0xffff_ffffu64
+                        if payload.ptr_words >= 2u64 {
+                            let raw_caps = seg_u64(seg, payload.ptr_word + 1u64)?
+                            if raw_caps != 0u64 && (raw_caps & 3u64) == 1u64 && ((raw_caps >> 32) & 7u64) == 7u64 {
+                                let off_u = (raw_caps >> 2) & 0x3fff_ffffu64
+                                let off: i64 = if (off_u & 0x2000_0000u64) != 0u64 {
+                                    (off_u | 0xffff_ffff_c000_0000u64).to_i64()
+                                } else {
+                                    off_u.to_i64()
+                                }
+                                let target_i = (payload.ptr_word + 1u64).to_i64() + 1i64 + off
+                                let seg_words = seg.len / 8u64
+                                if target_i >= 0i64 && target_i.to_u64() < seg_words {
+                                    let tag_word = target_i.to_u64()
+                                    let tag = seg_u64(seg, tag_word)?
+                                    let elem_count = (tag >> 2) & 0x3fff_ffffu64
+                                    let data_words = (tag >> 32) & 0xffffu64
+                                    let ptr_words = (tag >> 48) & 0xffffu64
+                                    let stride = data_words + ptr_words
+                                    let elem_word = tag_word + 1u64 + cap_idx * stride
+                                    if cap_idx < elem_count && data_words >= 1u64 && elem_word + stride <= seg_words {
+                                        let desc_which = seg_u16(seg, elem_word * 8u64)?
+                                        if desc_which == 1u16 || desc_which == 2u16 {
+                                            let export_id = seg_u32(seg, elem_word * 8u64 + 4u64)?
+                                            return RpcReturn.BootstrapOk { answer_id, export_id }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return RpcReturn.Empty { answer_id }
+                    }
+                    if raw_content == 0u64 {
+                        return RpcReturn.Empty { answer_id }
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    decode_rpc_return(frame)?
+}
+
+// Synthetic Return frame builders for unit and loopback integration tests.
+pub fn encode_test_bootstrap_return(answer_id: u32, export_id: u32, mut out: std.bytes.Bytes) {
+    let seg = std.bytes.Bytes.with_capacity(96u64)
+    let _r = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let ret = capnp_alloc_words(mut seg, 3u64)
+    let payload = capnp_alloc_words(mut seg, 2u64)
+    let tag_word = capnp_alloc_words(mut seg, 1u64)
+    let desc = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 3u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, ret, 2u16, 1u16))
+    capnp_put_u32(mut seg, ret * 8u64, answer_id)
+    capnp_put_u16(mut seg, ret * 8u64 + 6u64, 0u16)
+    capnp_put_u64(mut seg, ret + 2u64, capnp_struct_ptr(ret + 2u64, payload, 0u16, 2u16))
+    capnp_put_u64(mut seg, payload, 3u64)
+    capnp_put_u64(mut seg, payload + 1u64, capnp_list_ptr(payload + 1u64, tag_word, 7u64, 2u64))
+    capnp_put_u64(mut seg, tag_word, (1u64 << 2) | (1u64 << 32) | (1u64 << 48))
+    capnp_put_u16(mut seg, desc * 8u64, 1u16)
+    capnp_put_u32(mut seg, desc * 8u64 + 4u64, export_id)
+    capnp_frame_single(seg, mut out)
+}
+
+pub fn encode_test_register_ok_return(answer_id: u32, uuid: [u8; 16], location: [u8], remotely_managed: bool, mut out: std.bytes.Bytes) {
+    let seg = std.bytes.Bytes.with_capacity(160u64)
+    let _r = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let ret = capnp_alloc_words(mut seg, 3u64)
+    let payload = capnp_alloc_words(mut seg, 2u64)
+    let results = capnp_alloc_words(mut seg, 1u64)
+    let resp = capnp_alloc_words(mut seg, 2u64)
+    let cd = capnp_alloc_words(mut seg, 3u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 3u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, ret, 2u16, 1u16))
+    capnp_put_u32(mut seg, ret * 8u64, answer_id)
+    capnp_put_u16(mut seg, ret * 8u64 + 6u64, 0u16)
+    capnp_put_u64(mut seg, ret + 2u64, capnp_struct_ptr(ret + 2u64, payload, 0u16, 2u16))
+    capnp_put_u64(mut seg, payload, capnp_struct_ptr(payload, results, 0u16, 1u16))
+    capnp_put_u64(mut seg, results, capnp_struct_ptr(results, resp, 1u16, 1u16))
+    capnp_put_u16(mut seg, resp * 8u64, 1u16)
+    capnp_put_u64(mut seg, resp + 1u64, capnp_struct_ptr(resp + 1u64, cd, 1u16, 2u16))
+    seg.set(cd * 8u64, if remotely_managed { 1u8 } else { 0u8 })
+    capnp_write_data(mut seg, cd + 1u64, uuid)
+    capnp_write_text(mut seg, cd + 2u64, location)
+    capnp_frame_single(seg, mut out)
+}
+
+pub fn encode_test_register_err_return(answer_id: u32, cause: [u8], should_retry: bool, retry_after_ns: i64, mut out: std.bytes.Bytes) {
+    let seg = std.bytes.Bytes.with_capacity(160u64)
+    let _r = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let ret = capnp_alloc_words(mut seg, 3u64)
+    let payload = capnp_alloc_words(mut seg, 2u64)
+    let results = capnp_alloc_words(mut seg, 1u64)
+    let resp = capnp_alloc_words(mut seg, 2u64)
+    let ce = capnp_alloc_words(mut seg, 3u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 3u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, ret, 2u16, 1u16))
+    capnp_put_u32(mut seg, ret * 8u64, answer_id)
+    capnp_put_u16(mut seg, ret * 8u64 + 6u64, 0u16)
+    capnp_put_u64(mut seg, ret + 2u64, capnp_struct_ptr(ret + 2u64, payload, 0u16, 2u16))
+    capnp_put_u64(mut seg, payload, capnp_struct_ptr(payload, results, 0u16, 1u16))
+    capnp_put_u64(mut seg, results, capnp_struct_ptr(results, resp, 1u16, 1u16))
+    capnp_put_u16(mut seg, resp * 8u64, 0u16)
+    capnp_put_u64(mut seg, resp + 1u64, capnp_struct_ptr(resp + 1u64, ce, 2u16, 1u16))
+    capnp_put_u64(mut seg, ce, retry_after_ns.to_u64())
+    seg.set(ce * 8u64 + 8u64, if should_retry { 1u8 } else { 0u8 })
+    capnp_write_text(mut seg, ce + 2u64, cause)
+    capnp_frame_single(seg, mut out)
+}
+
+pub fn encode_test_exception_return(answer_id: u32, reason: [u8], kind: u16, mut out: std.bytes.Bytes) {
+    let seg = std.bytes.Bytes.with_capacity(128u64)
+    let _r = capnp_alloc_words(mut seg, 1u64)
+    let msg = capnp_alloc_words(mut seg, 2u64)
+    let ret = capnp_alloc_words(mut seg, 3u64)
+    let exc = capnp_alloc_words(mut seg, 2u64)
+    capnp_put_u64(mut seg, 0u64, capnp_struct_ptr(0u64, msg, 1u16, 1u16))
+    capnp_put_u16(mut seg, msg * 8u64, 3u16)
+    capnp_put_u64(mut seg, msg + 1u64, capnp_struct_ptr(msg + 1u64, ret, 2u16, 1u16))
+    capnp_put_u32(mut seg, ret * 8u64, answer_id)
+    capnp_put_u16(mut seg, ret * 8u64 + 6u64, 1u16)
+    capnp_put_u64(mut seg, ret + 2u64, capnp_struct_ptr(ret + 2u64, exc, 1u16, 1u16))
+    capnp_put_u16(mut seg, exc * 8u64 + 4u64, kind)
+    capnp_write_text(mut seg, exc + 1u64, reason)
+    capnp_frame_single(seg, mut out)
+}

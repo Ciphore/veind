@@ -1,0 +1,20 @@
+services:
+  veind:
+    # Drop-in replacement for cloudflare/cloudflared:latest (~2 MiB FROM scratch image)
+    image: ghcr.io/ciphore/veind:latest
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 16m
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+      TUNNEL_METRICS: 0.0.0.0:20241
+      TUNNEL_GRACE_PERIOD: 30s
+      # TUNNEL_LOG_OUTPUT: json
+    command: ["tunnel", "run", "--no-autoupdate"]
+    # Optional: mount an existing cloudflared config.yml instead of dashboard ingress
+    # (send SIGHUP via `docker compose kill -s HUP veind` to hot-reload ingress rules)
+    # volumes:
+    #   - ./config.yml:/etc/veind/config.yml:ro
+    # command: ["run", "--config", "/etc/veind/config.yml"]
+    ports:
+      - "127.0.0.1:20241:20241"

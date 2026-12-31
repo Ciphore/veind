@@ -1,0 +1,229 @@
+namespace veind
+
+/// Cloudflare HTTP/2 Tunnel data-plane adapter (compatible with `cloudflared` 2026.11.2 wire format).
+@derive(Copy, Eq, Show)
+pub enum CfStreamKind {
+    Configuration,
+    WebSocket,
+    Tcp,
+    ControlStream,
+    Http,
+}
+
+/// Parsed request metadata extracted from a Cloudflare edge HTTP/2 HEADERS block.
+pub struct ParsedCfRequestHead {
+    pub kind: CfStreamKind,
+    pub method: str,
+    pub raw_path: str,
+    pub path: str,
+    pub query: str,
+    pub host: str,
+    pub scheme: str,
+    pub proxy_src: str,
+    pub headers: Vec<(str, str)>,
+}
+
+/// ASCII lowercase helper for header name comparisons.
+pub fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        b.push_byte(std.text.ascii_lower(s.byte(i)))
+        i += 1u64
+    }
+    try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Splits `/path?query` into `(path, query)`.
+pub fn split_path_query(target: str) -> (str, str) {
+    let i: u64 = 0u64
+    while i < target.len {
+        if target.byte(i) == 63u8 { // '?'
+            return (target[0u64 .. i].clone(), target[i + 1u64 .. target.len].clone())
+        }
+        i += 1u64
+    }
+    (target.clone(), "")
+}
+
+/// Stream classification order per Cloudflare's `origintunneld` H2 protocol:
+///   1. `cf-cloudflared-proxy-connection-upgrade == "update-configuration"` -> Configuration
+///   2. `cf-cloudflared-proxy-connection-upgrade == "websocket"` -> WebSocket
+///   3. `cf-cloudflared-proxy-src != ""` -> Tcp
+///   4. `cf-cloudflared-proxy-connection-upgrade == "control-stream"` -> ControlStream
+///   5. else -> Http
+pub fn classify_cf_stream_parts(upgrade_raw: str, proxy_src: str) -> CfStreamKind {
+    let upgrade_val = if upgrade_raw.len > 0u64 { ascii_lower_str(upgrade_raw) } else { "" }
+    if upgrade_val == "update-configuration" { return CfStreamKind.Configuration }
+    if upgrade_val == "websocket" { return CfStreamKind.WebSocket }
+    if proxy_src.len > 0u64 { return CfStreamKind.Tcp }
+    if upgrade_val == "control-stream" { return CfStreamKind.ControlStream }
+    CfStreamKind.Http
+}
+
+/// Parses an incoming Cloudflare edge HTTP/2 `Vec<http.H2Field>` into a structured request head,
+/// preserving all application headers while stripping internal Cloudflare tunnel framing headers.
+pub fn parse_cf_request_head(fields: Vec<http.H2Field>) -> ParsedCfRequestHead {
+    let method = "GET"
+    let raw_path = "/"
+    let authority = ""
+    let host_hdr = ""
+    let scheme = "https"
+    let upgrade_raw = ""
+    let proxy_src = ""
+    let headers: Vec<(str, str)> = []
+
+    for f in fields {
+        let name = try { std.bytes.to_str(f.name.view_of())? } catch { std.Malformed { .. } => continue }
+        let val = try { std.bytes.to_str(f.value.view_of())? } catch { std.Malformed { .. } => "" }
+        let low = ascii_lower_str(name)
+        if low == ":method" {
+            method = val
+        } else if low == ":path" {
+            raw_path = if val.len > 0u64 { val } else { "/" }
+        } else if low == ":authority" {
+            authority = val
+        } else if low == ":scheme" {
+            scheme = val
+        } else if low == "cf-cloudflared-proxy-connection-upgrade" {
+            upgrade_raw = val
+        } else if low == "cf-cloudflared-proxy-src" {
+            proxy_src = val
+        } else if low.starts_with(":") || low.starts_with("cf-int-") || low.starts_with("cf-cloudflared-") || low.starts_with("cf-proxy-") {
+            // Strip Cloudflare internal tunnel control headers before forwarding to origin.
+            continue
+        } else {
+            if low == "host" { host_hdr = val.clone() }
+            headers.push((name, val))
+        }
+    }
+
+    let kind = classify_cf_stream_parts(upgrade_raw, proxy_src)
+    let host = if authority.len > 0u64 { authority } else { host_hdr }
+    let (path, query) = split_path_query(raw_path)
+
+    ParsedCfRequestHead {
+        kind,
+        method,
+        raw_path,
+        path,
+        query,
+        host,
+        scheme,
+        proxy_src,
+        headers,
+    }
+}
+
+/// Fast path returning pre-encoded `base64.RawStdEncoding` constants for common response header names.
+pub fn b64_raw_header_name(name: str) -> str {
+    let low = ascii_lower_str(name)
+    if low == "content-type" { return "Q29udGVudC1UeXBl" }
+    if low == "content-length" { return "Q29udGVudC1MZW5ndGg" }
+    if low == "cache-control" { return "Q2FjaGUtQ29udHJvbA" }
+    if low == "x-content-type-options" { return "WC1Db250ZW50LVR5cGUtT3B0aW9ucw" }
+    if low == "content-encoding" { return "Q29udGVudC1FbmNvZGluZw" }
+    if low == "vary" { return "VmFyeQ" }
+    if low == "etag" { return "RXRhZw" }
+    if low == "expires" { return "RXhwaXJlcw" }
+    if low == "last-modified" { return "TGFzdC1Nb2RpZmllZA" }
+    std.enc.base64_str(name, std.enc.Base64.StandardNoPad)
+}
+
+/// Returns whether response header `name_low` is serialized into `cf-cloudflared-response-headers`.
+pub fn should_serialize_response_header(name_low: str) -> bool {
+    if name_low == "sec-websocket-accept" || name_low == "sec-websocket-protocol" || name_low == "sec-websocket-extensions" || name_low == "connection" || name_low == "upgrade" {
+        return true
+    }
+    if name_low == "transfer-encoding" || name_low == "keep-alive" || name_low == "te" || name_low == "proxy-connection" {
+        return false
+    }
+    if name_low.starts_with(":") || name_low.starts_with("cf-int-") || name_low.starts_with("cf-cloudflared-") || name_low.starts_with("cf-proxy-") {
+        return false
+    }
+    true
+}
+
+/// Encodes response headers into `b64raw(name1):b64raw(val1);b64raw(name2):b64raw(val2)`.
+/// Never includes a trailing semicolon; uses `StandardNoPad` (`+/` without `=`).
+pub fn encode_cf_response_headers(headers: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let first = true
+    for pair in headers {
+        let (name, val) = pair
+        let low = ascii_lower_str(name)
+        if !should_serialize_response_header(low) { continue }
+        if !first {
+            out.push_byte(59u8) // ';'
+        }
+        first = false
+        out.push_str(b64_raw_header_name(name))
+        out.push_byte(58u8) // ':'
+        let val_b64 = std.enc.base64_str(val, std.enc.Base64.StandardNoPad)
+        out.push_str(val_b64)
+    }
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+/// Builds the exact HTTP/2 response header block expected by Cloudflare `origintunneld`:
+///   - Rewrites `101 -> 200` (required for WebSocket upgrade responses)
+///   - Emits `cf-cloudflared-response-meta`
+///   - Emits `cf-cloudflared-response-headers`
+///   - Duplicates top-level `content-length` if present
+///   - Passes `cf-int-cloudflared-tracing` top-level if present
+pub fn build_cf_h2_response_head(
+    status: u16,
+    headers: Vec<(str, str)>,
+    is_connector_err: bool,
+    flow_limited: bool,
+) -> Vec<http.H2Field> {
+    let wire_status: u16 = if status == 101u16 { 200u16 } else { status }
+    let out: Vec<http.H2Field> = [http.H2Field.new(":status", "${wire_status}")]
+    let meta = if !is_connector_err {
+        "{\"src\":\"origin\"}"
+    } else if flow_limited {
+        "{\"src\":\"cloudflared\",\"flow_rate_limited\":true}"
+    } else {
+        "{\"src\":\"cloudflared\"}"
+    }
+    out.push(http.H2Field.new("cf-cloudflared-response-meta", meta))
+    let serialized = encode_cf_response_headers(headers)
+    if serialized.len > 0u64 {
+        out.push(http.H2Field.new("cf-cloudflared-response-headers", serialized))
+    }
+    for pair in headers {
+        let (name, val) = pair
+        let low = ascii_lower_str(name)
+        if low == "content-length" {
+            out.push(http.H2Field.new("content-length", val))
+        } else if low == "cf-int-cloudflared-tracing" {
+            out.push(http.H2Field.new("cf-int-cloudflared-tracing", val))
+        }
+    }
+    out
+}
+
+/// Formats the exact `update-configuration` acknowledgment JSON.
+pub fn format_update_config_ack(version: u64, err_msg: Option<str>) -> str {
+    match err_msg {
+        .None => "{\"lastAppliedVersion\":${version},\"err\":null}",
+        .Some(e) => "{\"lastAppliedVersion\":${version},\"err\":\"${escape_json_str(e)}\"}",
+    }
+}
+
+/// Escapes a string for JSON embedding.
+pub fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len + 8u64)
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b >= 32u8 { out.push_byte(b) }
+        i += 1u64
+    }
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+}

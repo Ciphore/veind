@@ -1,0 +1,1010 @@
+namespace veind
+
+// Comprehensive unit and loopback integration tests for veind.
+
+test "token: parse connector token (padded & unpadded) and cloudflared credentials JSON" {
+    let raw_json = "{\"a\":\"acct-123\",\"t\":\"01234567-89ab-cdef-0123-456789abcdef\",\"s\":\"c2VjcmV0LWJ5dGVz\",\"e\":\"us\"}"
+    let tok_pad = std.enc.base64_str(raw_json, std.enc.Base64.Standard)
+    let tok_nopad = std.enc.base64_str(raw_json, std.enc.Base64.StandardNoPad)
+
+    let c1 = parse_token(tok_pad)?
+    assert c1.account_tag == "acct-123"
+    assert c1.tunnel_id_str == "01234567-89ab-cdef-0123-456789abcdef"
+    assert c1.tunnel_id[0] == 0x01u8 && c1.tunnel_id[15] == 0xefu8
+    assert c1.endpoint == "us"
+    let sec_s = std.text.from_utf8(c1.tunnel_secret)?
+    assert sec_s == "secret-bytes"
+
+    let c2 = parse_token(tok_nopad)?
+    assert c2 == c1
+
+    let creds_json = "{\"AccountTag\":\"acct-123\",\"TunnelID\":\"01234567-89ab-cdef-0123-456789abcdef\",\"TunnelSecret\":\"c2VjcmV0LWJ5dGVz\",\"Endpoint\":\"us\"}"
+    let c3 = parse_credentials_json(creds_json)?
+    assert c3 == c1
+
+    // Invalid inputs must fail cleanly.
+    let bad_empty: Result<TunnelCredentials, TunnelError> = try parse_token("")
+    assert bad_empty is .Err(_)
+    let bad_uuid: Result<[u8; 16], TunnelError> = try parse_uuid("not-a-uuid")
+    assert bad_uuid is .Err(_)
+}
+
+test "quick tunnel: parse trycloudflare JSON and chunked HTTP/1.1 response" {
+    let api_json = "{\"success\":true,\"result\":{\"id\":\"11223344-5566-7788-99aa-bbccddeeff00\",\"name\":\"test\",\"hostname\":\"bright-river-1234.trycloudflare.com\",\"account_tag\":\"quick-acct\",\"secret\":\"dGVzdC1zZWNyZXQ=\"}}"
+    let api_b: [u8] = api_json
+    let qt = parse_quick_tunnel_json(api_b)?
+    assert qt.hostname == "bright-river-1234.trycloudflare.com"
+    assert qt.creds.account_tag == "quick-acct"
+    assert qt.creds.tunnel_id[0] == 0x11u8 && qt.creds.tunnel_id[15] == 0x00u8
+
+    // Chunked HTTP/1.1 response framing with chunk extension.
+    let http_chunked = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let http_b: [u8] = http_chunked
+    let (status, body) = parse_http1_response_simple(http_b)?
+    assert status == 200u16
+    assert std.text.from_utf8(body)? == "hello world"
+
+    // success=false must fail.
+    let fail_json: [u8] = "{\"success\":false}"
+    let fail_res: Result<QuickTunnel, TunnelError> = try parse_quick_tunnel_json(fail_json)
+    assert fail_res is .Err(_)
+}
+
+test "dns: resolv.conf parsing, query build, compressed SRV/A response decode, and EdgePool rotation" {
+    assert srv_name_for("") == "_v2-origintunneld._tcp.argotunnel.com"
+    assert srv_name_for("us") == "_us-v2-origintunneld._tcp.argotunnel.com"
+
+    let nss = parse_resolv_conf("# comment\nnameserver 192.168.1.1 # router\nnameserver 1.1.1.1\n")
+    assert nss.len() == 2u64
+    assert nss[0] == "192.168.1.1"
+    assert nss[1] == "1.1.1.1"
+
+    let q = build_dns_query(0x1234u16, "_v2-origintunneld._tcp.argotunnel.com", DNS_TYPE_SRV)?
+    assert q.len() > 20u64
+    assert q[0] == 0x12u8 && q[1] == 0x34u8
+
+    // Build synthetic DNS reply with 1 compressed SRV record and 1 A record.
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_u16_be(0x1234u16) // ID
+    pkt.push_u16_be(0x8180u16) // QR=1, RD=1, RA=1
+    pkt.push_u16_be(1u16)      // QDCOUNT
+    pkt.push_u16_be(2u16)      // ANCOUNT
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(0u16)
+    // Question at offset 12: "a.b"
+    pkt.push_byte(1u8); pkt.push_byte(97u8)
+    pkt.push_byte(1u8); pkt.push_byte(98u8)
+    pkt.push_byte(0u8)
+    pkt.push_u16_be(DNS_TYPE_SRV)
+    pkt.push_u16_be(DNS_CLASS_IN)
+    // Answer 1 (SRV): name ptr -> offset 12
+    pkt.push_u16_be(0xc00cu16)
+    pkt.push_u16_be(DNS_TYPE_SRV)
+    pkt.push_u16_be(DNS_CLASS_IN)
+    pkt.push_u32_be(60u32)
+    // RDATA: prio=10, weight=5, port=7844, target="r1.cf" (1+2 + 1+2 + 1 = 7B => total 13B)
+    pkt.push_u16_be(13u16)
+    pkt.push_u16_be(10u16)
+    pkt.push_u16_be(5u16)
+    pkt.push_u16_be(7844u16)
+    pkt.push_byte(2u8); pkt.push_str("r1")
+    pkt.push_byte(2u8); pkt.push_str("cf")
+    pkt.push_byte(0u8)
+    // Answer 2 (A): name ptr -> offset 12, IP 198.41.192.67
+    pkt.push_u16_be(0xc00cu16)
+    pkt.push_u16_be(DNS_TYPE_A)
+    pkt.push_u16_be(DNS_CLASS_IN)
+    pkt.push_u32_be(60u32)
+    pkt.push_u16_be(4u16)
+    pkt.push_byte(198u8); pkt.push_byte(41u8); pkt.push_byte(192u8); pkt.push_byte(67u8)
+
+    let (tc, srvs, ips) = parse_dns_response(pkt.view_of(), 0x1234u16)?
+    assert !tc
+    assert srvs.len() == 1u64
+    assert srvs[0].port == 7844u16 && srvs[0].target == "r1.cf"
+    assert ips.len() == 1u64 && ips[0] == "198.41.192.67"
+
+    let pool = EdgePool {
+        region1: [
+            EdgeTarget { ip: "198.41.192.7", port: 7844u16, zone: 1u8 },
+            EdgeTarget { ip: "198.41.192.27", port: 7844u16, zone: 1u8 },
+        ],
+        region2: [
+            EdgeTarget { ip: "198.41.200.13", port: 7844u16, zone: 2u8 },
+        ],
+    }
+    assert pool.pick(0u8, 0u64).ip == "198.41.192.7"
+    assert pool.pick(0u8, 1u64).ip == "198.41.192.27"
+    assert pool.pick(1u8, 0u64).ip == "198.41.200.13"
+}
+
+test "capnp: bootstrap, finish bit 32, register, unregister importedCap, and return decoders" {
+    let fin = std.bytes.Bytes.new()
+    encode_finish(7u32, false, mut fin)
+    let fv = fin.view_of()
+    // Header(8) + rootPtr(8) + msg(16) + fin(8) = 40 bytes; releaseResultCaps=false => wire bit 32 = 1 at byte 36
+    assert fv.len == 40u64
+    assert fv[36] == 1u8
+
+    let stream_buf = std.bytes.Bytes.new()
+    encode_test_bootstrap_return(0u32, 42u32, mut stream_buf)
+    let test_uuid: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    encode_test_register_ok_return(1u32, test_uuid, b"sjc01", true, mut stream_buf)
+    encode_test_register_err_return(2u32, b"EDUPCONN", true, 5_000_000_000i64, mut stream_buf)
+    encode_test_exception_return(3u32, b"unimplemented", 2u16, mut stream_buf)
+
+    let .Some(f0) = capnp_try_take_frame(mut stream_buf)? else { assert false; return }
+    assert decode_rpc_return_any(f0.view_of())? == RpcReturn.BootstrapOk { answer_id: 0u32, export_id: 42u32 }
+
+    let .Some(f1) = capnp_try_take_frame(mut stream_buf)? else { assert false; return }
+    assert decode_rpc_return_any(f1.view_of())? == RpcReturn.RegisterOk {
+        answer_id: 1u32,
+        uuid: test_uuid,
+        location_name: "sjc01",
+        remotely_managed: true,
+    }
+
+    let .Some(f2) = capnp_try_take_frame(mut stream_buf)? else { assert false; return }
+    assert decode_rpc_return_any(f2.view_of())? == RpcReturn.RegisterErr {
+        answer_id: 2u32,
+        cause: "EDUPCONN",
+        should_retry: true,
+        retry_after_ns: 5_000_000_000i64,
+    }
+
+    let .Some(f3) = capnp_try_take_frame(mut stream_buf)? else { assert false; return }
+    assert decode_rpc_return_any(f3.view_of())? == RpcReturn.Exception {
+        answer_id: 3u32,
+        reason: "unimplemented",
+        kind: 2u16,
+    }
+    assert stream_buf.len() == 0u64
+
+    // Verify UnregisterConnection importedCap frame encodes validly and is complete.
+    let unreg = std.bytes.Bytes.new()
+    encode_unregister_connection_imported(2u32, 42u32, mut unreg)
+    let .Some(uf) = capnp_try_take_frame(mut unreg)? else { assert false; return }
+    assert uf.len() >= 88u64
+}
+
+test "h2_adapter: stream classification, inbound filtering, and 101->200 WebSocket response encoding" {
+    assert classify_cf_stream_parts("update-configuration", "1.2.3.4:55") is CfStreamKind.Configuration
+    assert classify_cf_stream_parts("websocket", "1.2.3.4:55") is CfStreamKind.WebSocket
+    assert classify_cf_stream_parts("control-stream", "1.2.3.4:55") is CfStreamKind.Tcp
+    assert classify_cf_stream_parts("control-stream", "") is CfStreamKind.ControlStream
+    assert classify_cf_stream_parts("", "") is CfStreamKind.Http
+
+    let parsed = parse_cf_request_head([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":path", "/api/echo?x=1"),
+        http.H2Field.new(":authority", "demo.example.com"),
+        http.H2Field.new("cf-int-edge-secret", "drop-me"),
+        http.H2Field.new("cf-connecting-ip", "203.0.113.9"),
+        http.H2Field.new("x-custom", "keep-me"),
+    ])
+    assert parsed.kind is CfStreamKind.Http
+    assert parsed.method == "POST"
+    assert parsed.path == "/api/echo"
+    assert parsed.query == "x=1"
+    assert parsed.host == "demo.example.com"
+    assert parsed.headers.len() == 2u64
+
+    // 101 Switching Protocols must rewrite to :status 200 and retain Sec-WebSocket-Accept + Upgrade.
+    let h2_resp = build_cf_h2_response_head(
+        101u16,
+        [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            ("Transfer-Encoding", "chunked"),
+        ],
+        false,
+        false,
+    )
+    assert std.text.from_utf8(h2_resp[0].value.clone())? == "200"
+    assert std.text.from_utf8(h2_resp[1].value.clone())? == "{\"src\":\"origin\"}"
+    let enc_hdrs = std.text.from_utf8(h2_resp[2].value.clone())?
+    // Contains base64("Sec-WebSocket-Accept") and excludes Transfer-Encoding.
+    assert enc_hdrs.contains(std.enc.base64_str("Sec-WebSocket-Accept", std.enc.Base64.StandardNoPad))
+    assert !enc_hdrs.contains(std.enc.base64_str("Transfer-Encoding", std.enc.Base64.StandardNoPad))
+}
+
+test "ingress: service URL parsing, remote update-configuration, wildcard host and path matching" {
+    assert parse_service_url("http://127.0.0.1:8080")? == OriginService.Http { host: "127.0.0.1", port: 8080u16, is_https: false, base_path: "" }
+    assert parse_service_url("https://api.local/v1/")? == OriginService.Http { host: "api.local", port: 443u16, is_https: true, base_path: "/v1" }
+    assert parse_service_url("http://[::1]:3000")? == OriginService.Http { host: "::1", port: 3000u16, is_https: false, base_path: "" }
+    assert parse_service_url("unix:/run/app.sock")? == OriginService.Unix { path: "/run/app.sock" }
+    assert parse_service_url("tcp://10.0.0.5:22")? == OriginService.Tcp { host: "10.0.0.5", port: 22u16 }
+    assert parse_service_url("hello_world")? == OriginService.HelloWorld
+    assert parse_service_url("http_status:404")? == OriginService.HttpStatus { status: 404u16 }
+
+    let cfg_json = "{\"version\":7,\"config\":{\"originRequest\":{\"connectTimeout\":5},\"ingress\":[{\"hostname\":\"api.example.com\",\"path\":\"^/v1(/.*)?$\",\"service\":\"http://127.0.0.1:9001\",\"originRequest\":{\"httpHostHeader\":\"internal.api\"}},{\"hostname\":\"*.example.com\",\"service\":\"unix:/tmp/web.sock\"},{\"service\":\"http_status:404\"}]}}"
+    let cfg_b: [u8] = cfg_json
+    let cfg = parse_update_config(cfg_b)?
+    assert cfg.version == 7u64
+    assert cfg.rules.len() == 3u64
+
+    let .Some(r1) = cfg.resolve("API.EXAMPLE.COM:443", "/v1/users") else { assert false; return }
+    assert r1.service == OriginService.Http { host: "127.0.0.1", port: 9001u16, is_https: false, base_path: "" }
+    assert r1.origin_req.http_host_header == "internal.api"
+    assert r1.origin_req.connect_timeout_ms == 5_000u64
+
+    // Non-/v1 path on api.example.com falls through to *.example.com wildcard!
+    let .Some(r2) = cfg.resolve("api.example.com", "/home") else { assert false; return }
+    assert r2.service == OriginService.Unix { path: "/tmp/web.sock" }
+
+    // Unmatched host hits catch-all 404.
+    let .Some(r3) = cfg.resolve("other.org", "/") else { assert false; return }
+    assert r3.service == OriginService.HttpStatus { status: 404u16 }
+}
+
+test "h1_stream: adversarial 1-byte streaming parse for 100-continue, chunked SSE, and 101 WebSocket" {
+    let req_out = std.bytes.Bytes.new()
+    serialize_http1_request("GET", "/sse", "", "demo.local", [("Accept", "text/event-stream")], false, Option.Some(0u64), true, mut req_out)
+    let req_str = std.bytes.to_str(req_out.view_of())?
+    assert req_str.starts_with("GET /sse HTTP/1.1\r\n")
+    assert req_str.contains("Connection: keep-alive\r\n")
+    assert !req_str.contains("Transfer-Encoding:")
+    assert !req_str.contains("Content-Length:")
+
+    // 1. 100 Continue + 200 OK chunked SSE fed 1 byte at a time.
+    let wire = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n7\r\ndata: 1\r\n7\r\ndata: 2\r\n0\r\n\r\n"
+    let wire_b: [u8] = wire
+    let p = H1RespParser.new(false)
+    let got_status: u16 = 0u16
+    let chunks: Vec<str> = []
+    let ended = false
+    let i: u64 = 0u64
+    while i < wire_b.len {
+        p.feed(wire_b[i .. i + 1u64])
+        loop {
+            match p.next() {
+                H1RespEvent.NeedMore => break,
+                H1RespEvent.Head { head } => got_status = head.status,
+                H1RespEvent.Data { bytes } => chunks.push(std.text.from_utf8(bytes)?),
+                H1RespEvent.End => { ended = true; break }
+                H1RespEvent.Error { .. } => { assert false; break }
+            }
+        }
+        i += 1u64
+    }
+    assert got_status == 200u16
+    assert ended
+    let joined = std.bytes.Bytes.new()
+    for c in chunks { joined.push_str(c) }
+    assert std.bytes.to_str(joined.view_of())? == "data: 1data: 2"
+
+    // 2. 101 Switching Protocols preserves trailing WebSocket payload bytes immediately.
+    let ws_b: [u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: abc\r\n\r\n\x81\x02hi"
+    let p2 = H1RespParser.new(false)
+    p2.feed(ws_b)
+    let head_ok = false
+    let trail_len: u64 = 0u64
+    loop {
+        match p2.next() {
+            H1RespEvent.NeedMore => break,
+            H1RespEvent.Head { head } => {
+                assert head.status == 101u16 && head.is_upgrade
+                head_ok = true
+            }
+            H1RespEvent.Data { bytes } => trail_len += bytes.len(),
+            H1RespEvent.End => break,
+            H1RespEvent.Error { .. } => { assert false; break }
+        }
+    }
+    assert head_ok && trail_len == 4u64
+}
+
+test "loopback e2e: Poll-multiplexed UpstreamPool proxies HTTP POST, streaming chunked SSE, and WebSocket 101->200" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.Unaudited } {
+        // Bind a real local TCP test origin on an ephemeral 127.0.0.1 port.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        let port = try { std.sys.Net.local_port(listener)? } catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+
+        let srv_thread = match std.sys.Thread.spawn(move listener, std.sys.Thread.Options { name: .Some("test-origin") }, { move lfd =>
+            defer std.sys.Net.close_quiet(move lfd)
+            let _ = try std.sys.Net.set_nonblocking(lfd, true)
+            let lp = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return }
+            defer { let _ = try std.sys.Poll.close(mut lp) }
+            let _ = try std.sys.Poll.register_fd(mut lp, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+            let levs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let handled: u64 = 0u64
+            let srv_deadline = std.sys.Clock.now() + 4_000_000_000u64
+            while handled < 2u64 && std.sys.Clock.now() < srv_deadline {
+                levs.clear()
+                let n_ev = try { std.sys.Poll.wait(mut lp, mut levs, .Some(200_000_000u64))? } catch { _ => break }
+                if n_ev == 0u64 { continue }
+                match try std.sys.Net.accept_nonblocking(lfd) {
+                    .Ok(cfd) => {
+                        let _ = try std.sys.Net.set_nonblocking(cfd, false)
+                        let req_buf = std.bytes.Bytes.with_capacity(2_048u64)
+                        let _ = try std.sys.Net.recv_upto(cfd, mut req_buf, 2_048u64)
+                        let req_s = try { std.bytes.to_str(req_buf.view_of())? } catch { _ => "" }
+                        if req_s.contains("Upgrade: websocket") || req_s.contains("upgrade: websocket") {
+                            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: TEST-ACCEPT\r\n\r\n"
+                            let resp_b: [u8] = resp
+                            let _ = try std.sys.Net.send(cfd, resp_b)
+                            let frame = std.bytes.Bytes.with_capacity(256u64)
+                            let n = try { std.sys.Net.recv_upto(cfd, mut frame, 256u64)? } catch { _ => 0u64 }
+                            if n > 0u64 {
+                                let _ = try std.sys.Net.send(cfd, frame.view_of())
+                            }
+                        } else {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nchunk1\r\n6\r\nchunk2\r\n0\r\n\r\n"
+                            let resp_b: [u8] = resp
+                            let _ = try std.sys.Net.send(cfd, resp_b)
+                        }
+                        std.sys.Net.close_quiet(move cfd)
+                        handled += 1u64
+                    }
+                    .Err(_) => ()
+                }
+            }
+        }) {
+            .Ok(h) => h,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move e.arg)
+                assert false
+                return
+            }
+        }
+        defer std.sys.Thread.join(move srv_thread)
+
+        // Pair a server-role H2Conn (veind) with a client-role H2Conn (simulated Cloudflare Edge).
+        let cfg_s = http.H2Config { max_streams: 32u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let cfg_c = http.H2Config { max_streams: 32u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let s_tx = std.bytes.Bytes.new()
+        let c_tx = std.bytes.Bytes.new()
+        let h2_srv = http.H2Conn.open(.Server, cfg_s, mut s_tx)
+        let h2_cli = http.H2Conn.open(.Client, cfg_c, mut c_tx)
+
+        // Exchange opening SETTINGS frames.
+        let at_c: u64 = 0u64
+        while at_c < c_tx.len() { let _ = h2_srv.receive_stream(c_tx.view_of(), mut at_c, mut s_tx)? }
+        c_tx.clear()
+        let at_s: u64 = 0u64
+        while at_s < s_tx.len() { let _ = h2_cli.receive_stream(s_tx.view_of(), mut at_s, mut c_tx)? }
+        s_tx.clear()
+
+        // Client opens stream 1 (HTTP SSE) and stream 3 (WebSocket upgrade).
+        let st_http = h2_cli.open_stream([
+            http.H2Field.new(":method", "GET"),
+            http.H2Field.new(":path", "/events"),
+            http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":authority", "test.local"),
+        ], true, mut c_tx)?
+
+        let st_ws = h2_cli.open_stream([
+            http.H2Field.new(":method", "GET"),
+            http.H2Field.new(":path", "/ws"),
+            http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":authority", "test.local"),
+            http.H2Field.new("cf-cloudflared-proxy-connection-upgrade", "websocket"),
+            http.H2Field.new("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            http.H2Field.new("sec-websocket-version", "13"),
+        ], false, mut c_tx)?
+
+        let ingress = IngressConfig.single_origin("http://127.0.0.1:${port}", OriginRequestConfig.default_cfg())?
+        let rt = TunnelRuntime.new(move ingress, DispatchMode.ReverseProxy, "", true, std.sys.Clock.now())
+        defer rt.drop()
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let pool = UpstreamPool.new()
+        defer UpstreamPool.close_all(move pool, mut poller, rt)
+
+        // Feed client HEADERS into server H2Conn -> opens both non-blocking upstream sockets.
+        let at1: u64 = 0u64
+        while at1 < c_tx.len() {
+            match h2_srv.receive_stream(c_tx.view_of(), mut at1, mut s_tx)? {
+                .Some(http.H2StreamEvent.Headers { stream, headers, end_stream }) => {
+                    let parsed = parse_cf_request_head(headers)
+                    let .Some(route) = rt.resolve_route(parsed.host, parsed.path) else { assert false; break }
+                    pool.open_stream(stream, parsed, end_stream, route, mut poller, mut h2_srv, mut s_tx, rt)
+                }
+                _ => ()
+            }
+        }
+        c_tx.clear()
+
+        // Drive the Poll loop until both HTTP SSE and WebSocket echo complete!
+        let http_body = std.bytes.Bytes.new()
+        let http_done = false
+        let ws_upgraded = false
+        let ws_echo = std.bytes.Bytes.new()
+        let ws_sent_payload = false
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+
+        while (!http_done || ws_echo.len() < 7u64) && std.sys.Clock.now() < deadline {
+            evs.clear()
+            let n = std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64))?
+            if n > 0u64 {
+                for ev in evs {
+                    if ev.token.raw >= TOKEN_UPSTREAM_BASE {
+                        pool.on_poll_event(ev, mut poller, mut h2_srv, mut s_tx, rt)
+                    }
+                }
+            }
+            if s_tx.len() > 0u64 {
+                let at_r: u64 = 0u64
+                while at_r < s_tx.len() {
+                    match h2_cli.receive_stream(s_tx.view_of(), mut at_r, mut c_tx)? {
+                        .Some(http.H2StreamEvent.Headers { stream, headers, end_stream: _ }) => {
+                            if stream == st_ws {
+                                // Verify 101 -> 200 rewrite and Sec-WebSocket-Accept propagation!
+                                let saw_200 = false
+                                let saw_accept = false
+                                for f in headers {
+                                    let k = std.text.from_utf8(f.name.clone())?
+                                    let v = std.text.from_utf8(f.value.clone())?
+                                    if k == ":status" && v == "200" { saw_200 = true }
+                                    if k == "cf-cloudflared-response-headers" && v.contains(std.enc.base64_str("TEST-ACCEPT", std.enc.Base64.StandardNoPad)) {
+                                        saw_accept = true
+                                    }
+                                }
+                                assert saw_200 && saw_accept
+                                ws_upgraded = true
+                            }
+                        }
+                        .Some(http.H2StreamEvent.Data { stream, bytes, end_stream }) => {
+                            if stream == st_http {
+                                http_body.push_bytes(bytes.view_of())
+                                if end_stream { http_done = true }
+                            } else if stream == st_ws {
+                                ws_echo.push_bytes(bytes.view_of())
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                s_tx.clear()
+            }
+            if ws_upgraded && !ws_sent_payload {
+                ws_sent_payload = true
+                h2_cli.send_data(st_ws, b"ws-ping", true, mut c_tx)?
+            }
+            if c_tx.len() > 0u64 {
+                let at_w: u64 = 0u64
+                while at_w < c_tx.len() {
+                    match h2_srv.receive_stream(c_tx.view_of(), mut at_w, mut s_tx)? {
+                        .Some(http.H2StreamEvent.Data { stream, bytes, end_stream }) => {
+                            pool.on_h2_data(stream, bytes.view_of(), end_stream, mut poller, mut h2_srv, mut s_tx, rt)
+                        }
+                        _ => ()
+                    }
+                }
+                c_tx.clear()
+            }
+        }
+
+        // Ensure srv_thread never blocks forever if an assertion fails: close pool BEFORE joining!
+        let metrics_txt = render_prometheus_metrics(rt)
+        if !http_done || !ws_upgraded || ws_echo.len() < 7u64 {
+            std.sys.Stdio.eprintln("DEBUG e2e: http_done=${http_done} http_len=${http_body.len()} ws_upgraded=${ws_upgraded} ws_echo_len=${ws_echo.len()} metrics=${metrics_txt}")
+        }
+        assert http_done
+        assert std.bytes.to_str(http_body.view_of())? == "chunk1chunk2"
+        assert ws_upgraded
+        assert std.bytes.to_str(ws_echo.view_of())? == "ws-ping"
+        assert metrics_txt.contains("veind_websockets_total 1")
+    }
+}
+
+priv layer EchoHandler: OriginHandler {
+    fn handle(req: TunnelRequest) -> TunnelResponse {
+        let hdr = req.header("x-test") ?? "none"
+        TunnelResponse.ok_text("${req.method} ${req.path} ${hdr}")
+    }
+}
+
+test "library API: custom OriginHandler layer handles TunnelRequest cleanly" {
+    provide { EchoHandler } {
+        let req = TunnelRequest {
+            method: "POST",
+            path: "/hello",
+            query: "a=1",
+            host: "app.example.com",
+            headers: [("X-Test", "veind-lib")],
+            body: [],
+        }
+        let resp = OriginHandler.handle(req)
+        assert resp.status == 200u16
+        assert std.text.from_utf8(resp.body)? == "POST /hello veind-lib"
+    }
+}
+
+test "loopback e2e: raw TCP proxy stream bridges bidirectional bytes and half-close" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+        let port = try { std.sys.Net.local_port(listener)? } catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+
+        let srv_thread = match std.sys.Thread.spawn(move listener, std.sys.Thread.Options { name: .Some("test-tcp") }, { move lfd =>
+            defer std.sys.Net.close_quiet(move lfd)
+            match try std.sys.Net.accept(lfd) {
+                .Ok(cfd) => {
+                    let rx = std.bytes.Bytes.with_capacity(256u64)
+                    let n = try { std.sys.Net.recv_upto(cfd, mut rx, 256u64)? } catch { _ => 0u64 }
+                    if n > 0u64 {
+                        let _ = try std.sys.Net.send(cfd, b"ECHO:")
+                        let _ = try std.sys.Net.send(cfd, rx.view_of())
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+                .Err(_) => ()
+            }
+        }) {
+            .Ok(h) => h,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move e.arg)
+                assert false
+                return
+            }
+        }
+        defer std.sys.Thread.join(move srv_thread)
+
+        let cfg_s = http.H2Config { max_streams: 16u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let cfg_c = http.H2Config { max_streams: 16u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let s_tx = std.bytes.Bytes.new()
+        let c_tx = std.bytes.Bytes.new()
+        let h2_srv = http.H2Conn.open(.Server, cfg_s, mut s_tx)
+        let h2_cli = http.H2Conn.open(.Client, cfg_c, mut c_tx)
+
+        let at_c: u64 = 0u64
+        while at_c < c_tx.len() { let _ = h2_srv.receive_stream(c_tx.view_of(), mut at_c, mut s_tx)? }
+        c_tx.clear()
+        let at_s: u64 = 0u64
+        while at_s < s_tx.len() { let _ = h2_cli.receive_stream(s_tx.view_of(), mut at_s, mut c_tx)? }
+        s_tx.clear()
+
+        let st_tcp = h2_cli.open_stream([
+            http.H2Field.new(":method", "GET"),
+            http.H2Field.new(":path", "/"),
+            http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":authority", "ssh.example.com"),
+            http.H2Field.new("cf-cloudflared-proxy-src", "203.0.113.7:54321"),
+        ], false, mut c_tx)?
+
+        let ingress = IngressConfig.single_origin("tcp://127.0.0.1:${port}", OriginRequestConfig.default_cfg())?
+        let rt = TunnelRuntime.new(move ingress, DispatchMode.ReverseProxy, "", true, std.sys.Clock.now())
+        defer rt.drop()
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let pool = UpstreamPool.new()
+        defer UpstreamPool.close_all(move pool, mut poller, rt)
+
+        let at1: u64 = 0u64
+        while at1 < c_tx.len() {
+            match h2_srv.receive_stream(c_tx.view_of(), mut at1, mut s_tx)? {
+                .Some(http.H2StreamEvent.Headers { stream, headers, end_stream }) => {
+                    let parsed = parse_cf_request_head(headers)
+                    assert parsed.kind is CfStreamKind.Tcp
+                    let .Some(route) = rt.resolve_route(parsed.host, parsed.path) else { assert false; break }
+                    pool.open_stream(stream, parsed, end_stream, route, mut poller, mut h2_srv, mut s_tx, rt)
+                }
+                _ => ()
+            }
+        }
+        c_tx.clear()
+
+        let tcp_ready = false
+        let tcp_sent = false
+        let tcp_out = std.bytes.Bytes.new()
+        let tcp_done = false
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+
+        while !tcp_done && std.sys.Clock.now() < deadline {
+            if s_tx.len() > 0u64 {
+                let at_r: u64 = 0u64
+                while at_r < s_tx.len() {
+                    match h2_cli.receive_stream(s_tx.view_of(), mut at_r, mut c_tx)? {
+                        .Some(http.H2StreamEvent.Headers { stream, headers: _, end_stream: _ }) => {
+                            if stream == st_tcp { tcp_ready = true }
+                        }
+                        .Some(http.H2StreamEvent.Data { stream, bytes, end_stream }) => {
+                            if stream == st_tcp {
+                                tcp_out.push_bytes(bytes.view_of())
+                                if end_stream { tcp_done = true }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                s_tx.clear()
+            }
+            if tcp_ready && !tcp_sent {
+                tcp_sent = true
+                h2_cli.send_data(st_tcp, b"raw-tcp-ok", true, mut c_tx)?
+            }
+            if c_tx.len() > 0u64 {
+                let at_w: u64 = 0u64
+                while at_w < c_tx.len() {
+                    match h2_srv.receive_stream(c_tx.view_of(), mut at_w, mut s_tx)? {
+                        .Some(http.H2StreamEvent.Data { stream, bytes, end_stream }) => {
+                            pool.on_h2_data(stream, bytes.view_of(), end_stream, mut poller, mut h2_srv, mut s_tx, rt)
+                        }
+                        _ => ()
+                    }
+                }
+                c_tx.clear()
+            }
+            if !tcp_done {
+                evs.clear()
+                let n = std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64))?
+                if n > 0u64 {
+                    for ev in evs {
+                        if ev.token.raw >= TOKEN_UPSTREAM_BASE {
+                            pool.on_poll_event(ev, mut poller, mut h2_srv, mut s_tx, rt)
+                        }
+                    }
+                }
+            }
+        }
+
+        assert tcp_done
+        assert std.bytes.to_str(tcp_out.view_of())? == "ECHO:raw-tcp-ok"
+        let metrics_txt = render_prometheus_metrics(rt)
+        assert metrics_txt.contains("veind_tcp_streams_total 1")
+        assert metrics_txt.contains("veind_active_streams 0")
+    }
+}
+
+test "config: cloudflared YAML config parsing, durations, SNI, validation, and URL rule match" {
+    assert parse_duration_ms("30s") == .Some(30_000u64)
+    assert parse_duration_ms("500ms") == .Some(500u64)
+    assert parse_duration_ms("1m30s") == .Some(90_000u64)
+    assert parse_duration_ms("1.5s") == .Some(1_500u64)
+    assert parse_duration_ms("10") == .Some(10_000u64)
+
+    let yaml_doc = "tunnel: 01234567-89ab-cdef-0123-456789abcdef\ncredentials-file: /etc/veind/creds.json\nha-connections: 4\nregion: us\nedge-ip-version: 6\ngrace-period: 15s\nmetrics: 127.0.0.1:20241\nloglevel: debug\noriginRequest:\n  connectTimeout: 5s\n  keepAliveConnections: 16\n  keepAliveTimeout: 45s\ningress:\n  - hostname: api.example.com\n    path: ^/v1(/.*)?$\n    service: https://127.0.0.1:8443\n    originRequest:\n      originServerName: api.internal\n      httpHostHeader: api.internal\n  - hostname: ssh.example.com\n    service: ssh://127.0.0.1:22\n  - service: http_status:404\n"
+
+    let cfg = parse_yaml_config(yaml_doc)?
+    assert cfg.credentials_file == "/etc/veind/creds.json"
+    assert cfg.ha_connections == 4u8
+    assert cfg.edge_region == "us"
+    assert cfg.edge_ip_version == "6"
+    assert cfg.grace_period_ms == 15_000u64
+    assert cfg.metrics == "127.0.0.1:20241"
+    assert cfg.loglevel == "debug"
+    assert cfg.has_ingress
+    assert cfg.ingress.rules.len() == 3u64
+    assert cfg.warnings.len() == 0u64
+
+    let .Some((idx1, r1)) = match_ingress_url(cfg.ingress, "https://api.example.com/v1/health?ok=1") else { assert false; return }
+    assert idx1 == 1u64
+    assert r1.origin_req.origin_server_name == "api.internal"
+    assert r1.origin_req.http_host_header == "api.internal"
+    assert r1.origin_req.connect_timeout_ms == 5_000u64
+    assert r1.origin_req.keep_alive_connections == 16u64
+    assert r1.origin_req.keep_alive_timeout_ms == 45_000u64
+
+    let .Some((idx2, r2)) = match_ingress_url(cfg.ingress, "https://ssh.example.com/") else { assert false; return }
+    assert idx2 == 2u64
+    assert r2.service == OriginService.Tcp { host: "127.0.0.1", port: 22u16 }
+
+    let .Some((idx3, r3)) = match_ingress_url(cfg.ingress, "https://unknown.example.com/") else { assert false; return }
+    assert idx3 == 3u64
+    assert r3.service == OriginService.HttpStatus { status: 404u16 }
+
+    // Missing catch-all final rule must fail validation.
+    let bad_yaml = "ingress:\n  - hostname: only.example.com\n    service: http://127.0.0.1:8080\n"
+    let bad_res: Result<YamlTunnelConfig, TunnelError> = try parse_yaml_config(bad_yaml)
+    assert bad_res is .Err(_)
+}
+
+test "cli: drop-in cloudflared subcommand and flag aliases parse cleanly" {
+    let o1 = parse_cli(["tunnel", "run", "--no-autoupdate", "--protocol", "http2", "--ha-connections", "3", "--region", "us", "--edge-ip-version", "4", "--grace-period", "20s", "--token", "abc"])?
+    assert o1.command == "run"
+    assert o1.ha == 3u8 && o1.ha_set
+    assert o1.edge_region == "us"
+    assert o1.edge_ip_version == "4"
+    assert o1.grace_period == "20s"
+    assert o1.token == "abc"
+
+    let o2 = parse_cli(["tunnel", "--url", "http://127.0.0.1:3000"])?
+    assert o2.command == "quick"
+    assert o2.url == "http://127.0.0.1:3000"
+
+    let o3 = parse_cli(["tunnel", "ingress", "rule", "https://app.example.com/api", "-c", "config.yml"])?
+    assert o3.command == "ingress-rule"
+    assert o3.sub_arg == "https://app.example.com/api"
+    assert o3.config_file == "config.yml"
+
+    let o4 = parse_cli(["tunnel", "ingress", "validate", "--config=config.yml"])?
+    assert o4.command == "ingress-validate"
+    assert o4.config_file == "config.yml"
+}
+
+test "loopback e2e: HTTP/1.1 keep-alive pool reuses single socket across sequential requests and retries stale EOF" {
+    provide { std.sys.Host, std.sys.Threads.Live, tls.Unaudited } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        let port = try { std.sys.Net.local_port(listener)? } catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let accepts = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+        let srv_arg = (move listener, std.sync.Shared.share(accepts))
+
+        // Upstream server:
+        // - Connection #1 serves 2 keep-alive requests on the SAME TCP socket, then closes it
+        //   (creating a stale idle socket in veind's pool!).
+        // - Connection #2 serves request #3 after veind transparently retries on a fresh socket!
+        let srv_thread = match std.sys.Thread.spawn(move srv_arg, std.sys.Thread.Options { name: .Some("test-ka") }, { move arg =>
+            let (lfd, acc) = move arg
+            defer {
+                std.sys.Net.close_quiet(move lfd)
+                std.sync.Shared.release(move acc)
+            }
+            let _ = try std.sys.Net.set_nonblocking(lfd, true)
+            let lp = match try std.sys.Poll.open() { .Ok(p) => p, .Err(_) => return }
+            defer { let _ = try std.sys.Poll.close(mut lp) }
+            let _ = try std.sys.Poll.register_fd(mut lp, lfd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+            let levs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let conn_num: u64 = 0u64
+            let deadline = std.sys.Clock.now() + 4_000_000_000u64
+            while conn_num < 2u64 && std.sys.Clock.now() < deadline {
+                levs.clear()
+                let n_ev = try { std.sys.Poll.wait(mut lp, mut levs, .Some(100_000_000u64))? } catch { _ => break }
+                if n_ev == 0u64 { continue }
+                match try std.sys.Net.accept_nonblocking(lfd) {
+                    .Ok(cfd) => {
+                        conn_num += 1u64
+                        std.sync.Shared.with(acc, { a => let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.Relaxed) })
+                        let _ = try std.sys.Net.set_nonblocking(cfd, false)
+                        let max_reqs: u64 = if conn_num == 1u64 { 2u64 } else { 1u64 }
+                        let r_i: u64 = 0u64
+                        while r_i < max_reqs {
+                            let rx = std.bytes.Bytes.with_capacity(2_048u64)
+                            let n = try { std.sys.Net.recv_upto(cfd, mut rx, 2_048u64)? } catch { _ => 0u64 }
+                            if n == 0u64 { break }
+                            let body = "conn=${conn_num}:req=${r_i + 1u64}"
+                            let body_b: [u8] = body
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body_b.len}\r\nConnection: keep-alive\r\n\r\n${body}"
+                            let resp_b: [u8] = resp
+                            let _ = try std.sys.Net.send(cfd, resp_b)
+                            r_i += 1u64
+                        }
+                        std.sys.Net.close_quiet(move cfd)
+                    }
+                    .Err(_) => ()
+                }
+            }
+        }) {
+            .Ok(h) => h,
+            .Err(e) => {
+                let (lfd, acc) = move e.arg
+                std.sys.Net.close_quiet(move lfd)
+                std.sync.Shared.release(move acc)
+                assert false
+                return
+            }
+        }
+        defer {
+            std.sys.Thread.join(move srv_thread)
+            std.sync.Shared.release(move accepts)
+        }
+
+        let cfg_s = http.H2Config { max_streams: 16u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let cfg_c = http.H2Config { max_streams: 16u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let s_tx = std.bytes.Bytes.new()
+        let c_tx = std.bytes.Bytes.new()
+        let h2_srv = http.H2Conn.open(.Server, cfg_s, mut s_tx)
+        let h2_cli = http.H2Conn.open(.Client, cfg_c, mut c_tx)
+
+        let at_c: u64 = 0u64
+        while at_c < c_tx.len() { let _ = h2_srv.receive_stream(c_tx.view_of(), mut at_c, mut s_tx)? }
+        c_tx.clear()
+        let at_s: u64 = 0u64
+        while at_s < s_tx.len() { let _ = h2_cli.receive_stream(s_tx.view_of(), mut at_s, mut c_tx)? }
+        s_tx.clear()
+
+        let ingress = IngressConfig.single_origin("http://127.0.0.1:${port}", OriginRequestConfig.default_cfg())?
+        let rt = TunnelRuntime.new(move ingress, DispatchMode.ReverseProxy, "", true, std.sys.Clock.now())
+        defer rt.drop()
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let pool = UpstreamPool.new()
+        defer UpstreamPool.close_all(move pool, mut poller, rt)
+
+        let bodies: Vec<str> = []
+        let req_num: u64 = 0u64
+        while req_num < 3u64 {
+            if req_num == 2u64 {
+                // Give upstream thread a brief moment to close conn #1 after serving req #2.
+                std.time.sleep(std.time.millis(30i64))
+            }
+            let st_id = h2_cli.open_stream([
+                http.H2Field.new(":method", "GET"),
+                http.H2Field.new(":path", "/ka/${req_num}"),
+                http.H2Field.new(":scheme", "https"),
+                http.H2Field.new(":authority", "ka.local"),
+            ], true, mut c_tx)?
+
+            let at_i: u64 = 0u64
+            while at_i < c_tx.len() {
+                match h2_srv.receive_stream(c_tx.view_of(), mut at_i, mut s_tx)? {
+                    .Some(http.H2StreamEvent.Headers { stream, headers, end_stream }) => {
+                        let parsed = parse_cf_request_head(headers)
+                        let .Some(route) = rt.resolve_route(parsed.host, parsed.path) else { assert false; break }
+                        pool.open_stream(stream, parsed, end_stream, route, mut poller, mut h2_srv, mut s_tx, rt)
+                    }
+                    _ => ()
+                }
+            }
+            c_tx.clear()
+
+            let got = std.bytes.Bytes.new()
+            let done = false
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+            let dl = std.sys.Clock.now() + 3_000_000_000u64
+            while !done && std.sys.Clock.now() < dl {
+                if s_tx.len() > 0u64 {
+                    let at_r: u64 = 0u64
+                    while at_r < s_tx.len() {
+                        match h2_cli.receive_stream(s_tx.view_of(), mut at_r, mut c_tx)? {
+                            .Some(http.H2StreamEvent.Data { stream, bytes, end_stream }) => {
+                                if stream == st_id {
+                                    got.push_bytes(bytes.view_of())
+                                    if end_stream { done = true }
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    s_tx.clear()
+                }
+                if !done {
+                    evs.clear()
+                    let n = std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64))?
+                    if n > 0u64 {
+                        for ev in evs {
+                            if ev.token.raw >= TOKEN_UPSTREAM_BASE {
+                                pool.on_poll_event(ev, mut poller, mut h2_srv, mut s_tx, rt)
+                            }
+                        }
+                    }
+                }
+            }
+            assert done
+            bodies.push(std.bytes.to_str(got.view_of())?)
+            req_num += 1u64
+        }
+
+        // Req 1 & Req 2 MUST have reused Connection #1; Req 3 transparently retried onto Connection #2!
+        assert bodies[0] == "conn=1:req=1"
+        assert bodies[1] == "conn=1:req=2"
+        assert bodies[2] == "conn=2:req=1"
+        let total_accepts = std.sync.Shared.with(accepts, { a => std.sync.Atomic.load(a, std.sync.Ordering.Relaxed) })
+        assert total_accepts == 2u64
+        let metrics_txt = render_prometheus_metrics(rt)
+        assert metrics_txt.contains("veind_upstream_pool_hits_total 2")
+        assert metrics_txt.contains("veind_upstream_pool_idle 1")
+    }
+}
+
+test "logging: JSON log formatting, escaping, and --output json CLI parse" {
+    let line = format_log_line(
+        LogLevel.Info,
+        "c0",
+        "registered \"edge\"=1.2.3.4\\pop\nok",
+        true,
+        true,
+        "2026-12-31T08:00:00Z",
+    )
+    assert line == "{\"time\":\"2026-12-31T08:00:00Z\",\"level\":\"info\",\"component\":\"c0\",\"message\":\"registered \\\"edge\\\"=1.2.3.4\\\\pop\\nok\"}"
+
+    let text_line = format_log_line(LogLevel.Warn, "veind", "hello", false, false, "")
+    assert text_line == "WRN veind hello"
+
+    let opts = parse_cli(["tunnel", "run", "--output", "json", "--metrics=127.0.0.1:20241"])?
+    assert opts.command == "run"
+    assert opts.output == "json"
+    assert opts.metrics == "127.0.0.1:20241"
+}
+
+test "env: TUNNEL_* cloudflared environment variable parity and CLI override precedence" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TUNNEL_CONFIG", "/etc/veind/from-env.yml")
+        std.sys.Env.Test.set("TUNNEL_METRICS", "0.0.0.0:20241")
+        std.sys.Env.Test.set("TUNNEL_LOGLEVEL", "DEBUG")
+        std.sys.Env.Test.set("TUNNEL_LOG_OUTPUT", "json")
+        std.sys.Env.Test.set("TUNNEL_EDGE_IP_VERSION", "6")
+        std.sys.Env.Test.set("TUNNEL_REGION", "US")
+        std.sys.Env.Test.set("TUNNEL_HA_CONNECTIONS", "3")
+        std.sys.Env.Test.set("TUNNEL_GRACE_PERIOD", "15s")
+        std.sys.Env.Test.set("TUNNEL_ORIGIN_CA_POOL", "/etc/ssl/custom.pem")
+        std.sys.Env.Test.set("TUNNEL_TRANSPORT_PROTOCOL", "http2")
+        std.sys.Env.Test.set("TUNNEL_URL", "http://127.0.0.1:9000")
+
+        // When no CLI flags are given, all TUNNEL_* env vars populate opts.
+        let merged = parse_cli(["tunnel", "run"])?
+        apply_env_to_cli(mut merged)?
+        assert merged.config_file == "/etc/veind/from-env.yml"
+        assert merged.metrics == "0.0.0.0:20241"
+        assert merged.loglevel == "debug"
+        assert merged.output == "json"
+        assert merged.edge_ip_version == "6"
+        assert merged.edge_region == "us"
+        assert merged.ha_set
+        assert merged.ha == 3u8
+        assert merged.grace_period == "15s"
+        assert merged.origin_ca == "/etc/ssl/custom.pem"
+        assert merged.protocol == "http2"
+        assert merged.url_set
+        assert merged.url == "http://127.0.0.1:9000"
+
+        // Explicit CLI flags always win over TUNNEL_* env vars.
+        let over = parse_cli(["run", "--ha", "2", "--loglevel", "warn", "--output", "text", "--region", "eu"])?
+        apply_env_to_cli(mut over)?
+        assert over.ha == 2u8
+        assert over.loglevel == "warn"
+        assert over.output == "text"
+        assert over.edge_region == "eu"
+        assert over.metrics == "0.0.0.0:20241"
+    }
+}
+
+test "sighup: local config.yml hot-reload updates active routes and preserves active config on error" {
+    provide { std.sys.Host } {
+        let p = "/tmp/veind-test-sighup-reload.yml"
+        let y1: [u8] = "tunnel: 11111111-2222-3333-4444-555555555555\ningress:\n  - hostname: app.example.com\n    service: http://127.0.0.1:8080\n  - service: http_status:404\n"
+        std.sys.Fs.write_atomic(p, y1)?
+        defer { let _ = try std.sys.Fs.remove(p) }
+
+        let ycfg1 = load_yaml_config_file(p)?
+        let rt = TunnelRuntime.new_configured(
+            IngressConfig { version: 0u64, rules: ycfg1.ingress.rules.clone() },
+            DispatchMode.ReverseProxy,
+            "",
+            true,
+            LogLevel.Silent,
+            false,
+            true,
+            p,
+            1_000u64,
+            std.sys.Clock.now(),
+        )
+        defer rt.drop()
+
+        // Initial route resolves to :8080.
+        match rt.resolve_route("app.example.com", "/") {
+            .Some(r) => match r.service {
+                .Http { port, .. } => assert port == 8080u16,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Write updated YAML (:9090) and hot-reload.
+        let y2: [u8] = "tunnel: 11111111-2222-3333-4444-555555555555\ningress:\n  - hostname: app.example.com\n    service: http://127.0.0.1:9090\n  - service: http_status:404\n"
+        std.sys.Fs.write_atomic(p, y2)?
+        assert reload_local_config(rt, p)
+
+        match rt.resolve_route("app.example.com", "/") {
+            .Some(r) => match r.service {
+                .Http { port, .. } => assert port == 9090u16,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        // Write invalid YAML (missing catch-all rule) -> reload fails safely & keeps :9090 active.
+        let bad: [u8] = "tunnel: 11111111-2222-3333-4444-555555555555\ningress:\n  - hostname: app.example.com\n    service: http://127.0.0.1:7777\n"
+        std.sys.Fs.write_atomic(p, bad)?
+        assert !reload_local_config(rt, p)
+
+        match rt.resolve_route("app.example.com", "/") {
+            .Some(r) => match r.service {
+                .Http { port, .. } => assert port == 9090u16,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+
+        let metrics_txt = render_prometheus_metrics(rt)
+        assert metrics_txt.contains("veind_config_reloads_total 1")
+    }
+}

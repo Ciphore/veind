@@ -1,0 +1,671 @@
+namespace veind
+
+// Cloudflare Tunnel ingress routing engine.
+//
+// Supports:
+// - Static CLI fallback origin (`--url http://127.0.0.1:8080`, `https://...`, `unix:/path.sock`,
+//   `tcp://127.0.0.1:22`, `hello_world`, `http_status:404`)
+// - Local `cloudflared`-compatible YAML ingress rules (`--config config.yml`)
+// - Dynamic remote configuration pushed live by the Cloudflare Zero Trust dashboard over
+//   `cf-cloudflared-proxy-connection-upgrade: update-configuration` streams.
+
+@derive(Eq, Show)
+pub enum OriginService {
+    Http { host: str, port: u16, is_https: bool, base_path: str },
+    Unix { path: str },
+    Tcp { host: str, port: u16 },
+    HelloWorld,
+    HttpStatus { status: u16 },
+}
+
+@derive(Eq, Show)
+pub struct OriginRequestConfig {
+    pub http_host_header: str,
+    pub origin_server_name: str,
+    pub match_sni_to_host: bool,
+    pub ca_pool_path: str,
+    pub connect_timeout_ms: u64,
+    pub keep_alive_connections: u64,
+    pub keep_alive_timeout_ms: u64,
+    pub disable_chunked_encoding: bool,
+    pub no_tls_verify_requested: bool,
+}
+
+pub fn OriginRequestConfig.default_cfg() -> OriginRequestConfig {
+    OriginRequestConfig {
+        http_host_header: "",
+        origin_server_name: "",
+        match_sni_to_host: false,
+        ca_pool_path: "",
+        connect_timeout_ms: 30_000u64,
+        keep_alive_connections: 32u64,
+        keep_alive_timeout_ms: 90_000u64,
+        disable_chunked_encoding: false,
+        no_tls_verify_requested: false,
+    }
+}
+
+pub fn OriginRequestConfig.clone_cfg(c: OriginRequestConfig) -> OriginRequestConfig {
+    OriginRequestConfig {
+        http_host_header: c.http_host_header.clone(),
+        origin_server_name: c.origin_server_name.clone(),
+        match_sni_to_host: c.match_sni_to_host,
+        ca_pool_path: c.ca_pool_path.clone(),
+        connect_timeout_ms: c.connect_timeout_ms,
+        keep_alive_connections: c.keep_alive_connections,
+        keep_alive_timeout_ms: c.keep_alive_timeout_ms,
+        disable_chunked_encoding: c.disable_chunked_encoding,
+        no_tls_verify_requested: c.no_tls_verify_requested,
+    }
+}
+
+/// Parses a Go-style duration string (`"30s"`, `"500ms"`, `"1m30s"`, `"2h"`, `"1.5s"`) or
+/// bare integer seconds (`"30"`) into milliseconds. Returns `.None` on invalid input.
+pub fn parse_duration_ms(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.len == 0u64 { return .None }
+    // Bare integer -> seconds (or nanoseconds if > 1_000_000).
+    let plain_num: Option<u64> = try std.num.parse_u64(s)
+    match plain_num {
+        .Some(v) => {
+            if v > 1_000_000u64 { return .Some(v / 1_000_000u64) }
+            return .Some(v * 1_000u64)
+        }
+        .None => ()
+    }
+    let total_ns: u64 = 0u64
+    let i: u64 = 0u64
+    let parsed_any = false
+    while i < s.len {
+        let int_part: u64 = 0u64
+        let frac_part: u64 = 0u64
+        let frac_scale: u64 = 1u64
+        let saw_digit = false
+        while i < s.len && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+            saw_digit = true
+            int_part = int_part * 10u64 + (s.byte(i) - 48u8).to_u64()
+            i += 1u64
+        }
+        if i < s.len && s.byte(i) == 46u8 { // '.'
+            i += 1u64
+            while i < s.len && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+                saw_digit = true
+                if frac_scale < 1_000_000u64 {
+                    frac_part = frac_part * 10u64 + (s.byte(i) - 48u8).to_u64()
+                    frac_scale *= 10u64
+                }
+                i += 1u64
+            }
+        }
+        if !saw_digit { return .None }
+        let unit_start = i
+        while i < s.len && !(s.byte(i) >= 48u8 && s.byte(i) <= 57u8) && s.byte(i) != 46u8 {
+            i += 1u64
+        }
+        let unit = s[unit_start .. i]
+        let mult_ns: u64 = if unit == "ns" {
+            1u64
+        } else if unit == "us" || unit == "µs" || unit == "μs" {
+            1_000u64
+        } else if unit == "ms" {
+            1_000_000u64
+        } else if unit == "s" {
+            1_000_000_000u64
+        } else if unit == "m" {
+            60_000_000_000u64
+        } else if unit == "h" {
+            3_600_000_000_000u64
+        } else {
+            return .None
+        }
+        total_ns += int_part * mult_ns + (frac_part * mult_ns) / frac_scale
+        parsed_any = true
+    }
+    if !parsed_any { return .None }
+    .Some(total_ns / 1_000_000u64)
+}
+
+@derive(Eq, Show)
+pub struct IngressRule {
+    pub hostname: str,
+    pub path: str,
+    pub service: OriginService,
+    pub origin_req: OriginRequestConfig,
+}
+
+pub struct IngressConfig {
+    pub version: u64,
+    pub rules: Vec<IngressRule>,
+}
+
+pub struct ResolvedRoute {
+    pub service: OriginService,
+    pub origin_req: OriginRequestConfig,
+}
+
+pub fn OriginService.clone_svc(s: OriginService) -> OriginService {
+    match s {
+        .Http { host, port, is_https, base_path } => OriginService.Http {
+            host: host.clone(),
+            port,
+            is_https,
+            base_path: base_path.clone(),
+        },
+        .Unix { path } => OriginService.Unix { path: path.clone() },
+        .Tcp { host, port } => OriginService.Tcp { host: host.clone(), port },
+        .HelloWorld => OriginService.HelloWorld,
+        .HttpStatus { status } => OriginService.HttpStatus { status },
+    }
+}
+
+/// Splits `host:port`, `[ipv6]:port`, or bare `host` into `(host, port)`.
+priv fn parse_host_port(authority: str, default_port: u16) -> (str, u16) fails { TunnelError } {
+    let a = authority.trim()
+    if a.len == 0u64 {
+        fail TunnelError.BadConfig { msg: "empty origin host" }
+    }
+    if a.byte(0u64) == 91u8 { // '[' IPv6 literal
+        let close: u64 = 0u64
+        let i: u64 = 1u64
+        while i < a.len {
+            if a.byte(i) == 93u8 { close = i; break }
+            i += 1u64
+        }
+        if close == 0u64 {
+            fail TunnelError.BadConfig { msg: "unclosed IPv6 bracket in origin URL" }
+        }
+        let host = a[1u64 .. close].clone()
+        if close + 1u64 == a.len {
+            return (host, default_port)
+        }
+        if a.byte(close + 1u64) != 58u8 {
+            fail TunnelError.BadConfig { msg: "unexpected trailing chars after IPv6 host" }
+        }
+        let p_str = a[close + 2u64 .. a.len]
+        let p = try { std.num.parse_u64(p_str)? } catch {
+            _ => fail TunnelError.BadConfig { msg: "invalid origin port" },
+        }
+        if p == 0u64 || p > 65535u64 {
+            fail TunnelError.BadConfig { msg: "origin port out of range" }
+        }
+        return (host, p.to_u16())
+    }
+    let colon_pos: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < a.len {
+        if a.byte(k) == 58u8 {
+            colon_pos = .Some(k)
+            break
+        }
+        k += 1u64
+    }
+    match colon_pos {
+        .Some(ci) => {
+            let host = a[0u64 .. ci].clone()
+            let p_str = a[ci + 1u64 .. a.len]
+            if host.len == 0u64 || p_str.len == 0u64 {
+                fail TunnelError.BadConfig { msg: "malformed host:port" }
+            }
+            let p = try { std.num.parse_u64(p_str)? } catch {
+                _ => fail TunnelError.BadConfig { msg: "invalid origin port" },
+            }
+            if p == 0u64 || p > 65535u64 {
+                fail TunnelError.BadConfig { msg: "origin port out of range" }
+            }
+            (host, p.to_u16())
+        }
+        .None => (a.clone(), default_port),
+    }
+}
+
+/// Parses a Cloudflare Tunnel service specification:
+/// - `http://127.0.0.1:8080`, `https://localhost:8443`, `http://[::1]:3000/prefix`
+/// - `unix:/run/app.sock` (or `unix:///run/app.sock`)
+/// - `tcp://127.0.0.1:22`, `ssh://127.0.0.1:22`, `rdp://127.0.0.1:3389`, `smb://127.0.0.1:445`
+/// - `hello_world` / `hello-world`
+/// - `http_status:404`
+pub fn parse_service_url(raw: str) -> OriginService fails { TunnelError } {
+    let s = raw.trim()
+    let low = ascii_lower_str(s)
+    if low == "hello_world" || low == "hello-world" {
+        return OriginService.HelloWorld
+    }
+    if low.starts_with("http_status:") {
+        let code_s = s[12u64 .. s.len].trim()
+        let code = try { std.num.parse_u64(code_s)? } catch {
+            _ => fail TunnelError.BadConfig { msg: "invalid http_status code" },
+        }
+        if code < 100u64 || code > 599u64 {
+            fail TunnelError.BadConfig { msg: "http_status out of 100..599 range" }
+        }
+        return OriginService.HttpStatus { status: code.to_u16() }
+    }
+    if low.starts_with("unix://") {
+        let p = s[7u64 .. s.len].trim()
+        if p.len == 0u64 { fail TunnelError.BadConfig { msg: "empty unix socket path" } }
+        return OriginService.Unix { path: p }
+    }
+    if low.starts_with("unix:") {
+        let p = s[5u64 .. s.len].trim()
+        if p.len == 0u64 { fail TunnelError.BadConfig { msg: "empty unix socket path" } }
+        return OriginService.Unix { path: p }
+    }
+    if low.starts_with("tcp://") {
+        let rest = s[6u64 .. s.len]
+        let (host, port) = parse_host_port(rest, 0u16)?
+        if port == 0u16 {
+            fail TunnelError.BadConfig { msg: "tcp:// service requires explicit port" }
+        }
+        return OriginService.Tcp { host, port }
+    }
+    if low.starts_with("ssh://") {
+        let rest = s[6u64 .. s.len]
+        let (host, port) = parse_host_port(rest, 22u16)?
+        return OriginService.Tcp { host, port }
+    }
+    if low.starts_with("rdp://") {
+        let rest = s[6u64 .. s.len]
+        let (host, port) = parse_host_port(rest, 3389u16)?
+        return OriginService.Tcp { host, port }
+    }
+    if low.starts_with("smb://") {
+        let rest = s[6u64 .. s.len]
+        let (host, port) = parse_host_port(rest, 445u16)?
+        return OriginService.Tcp { host, port }
+    }
+    if low.starts_with("http://") || low.starts_with("https://") {
+        let is_https = low.starts_with("https://")
+        let prefix_len: u64 = if is_https { 8u64 } else { 7u64 }
+        let rest = s[prefix_len .. s.len]
+        let slash_pos: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < rest.len {
+            if rest.byte(i) == 47u8 { // '/'
+                slash_pos = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let (auth, base_path) = match slash_pos {
+            .Some(si) => (rest[0u64 .. si].clone(), rest[si .. rest.len].clone()),
+            .None => (rest.clone(), ""),
+        }
+        let def_port: u16 = if is_https { 443u16 } else { 80u16 }
+        let (host, port) = parse_host_port(auth, def_port)?
+        let norm_bp = base_path
+        while norm_bp.len > 0u64 && norm_bp.byte(norm_bp.len - 1u64) == 47u8 {
+            norm_bp = norm_bp[0u64 .. norm_bp.len - 1u64].clone()
+        }
+        return OriginService.Http { host, port, is_https, base_path: norm_bp }
+    }
+    if s.contains(":") && !s.contains("://") {
+        let (host, port) = parse_host_port(s, 80u16)?
+        return OriginService.Http { host, port, is_https: false, base_path: "" }
+    }
+    fail TunnelError.BadConfig { msg: "unsupported origin service: ${s}" }
+}
+
+/// Builds a single catch-all `IngressConfig` for CLI `--url <service>`.
+pub fn IngressConfig.single_origin(service_url: str, origin_req: OriginRequestConfig) -> IngressConfig fails { TunnelError } {
+    let svc = parse_service_url(service_url)?
+    IngressConfig {
+        version: 0u64,
+        rules: [IngressRule { hostname: "", path: "", service: svc, origin_req: OriginRequestConfig.clone_cfg(origin_req) }],
+    }
+}
+
+/// Parses optional `originRequest` JSON object, inheriting defaults from `base`.
+priv fn parse_origin_request_json(val: std.json.Value, base: OriginRequestConfig) -> OriginRequestConfig {
+    let out = OriginRequestConfig.clone_cfg(base)
+    if !val.is_object() { return out }
+    match val.get_view("httpHostHeader") {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => { if s.trim().len > 0u64 { out.http_host_header = s.trim() } }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("originServerName") {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => { if s.trim().len > 0u64 { out.origin_server_name = s.trim() } }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("matchSNItoHost") {
+        .Some(v) => {
+            match v.as_bool() {
+                .Some(b) => out.match_sni_to_host = b,
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("caPool") {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => { if s.trim().len > 0u64 { out.ca_pool_path = s.trim() } }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("connectTimeout") {
+        .Some(v) => {
+            match v.as_u64() {
+                .Some(s) => {
+                    if s > 1_000_000u64 {
+                        out.connect_timeout_ms = s / 1_000_000u64
+                    } else if s > 0u64 {
+                        out.connect_timeout_ms = s * 1_000u64
+                    }
+                }
+                .None => {
+                    match v.as_str() {
+                        .Some(ds) => {
+                            match parse_duration_ms(ds) {
+                                .Some(ms) => { if ms > 0u64 { out.connect_timeout_ms = ms } }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("keepAliveConnections") {
+        .Some(v) => {
+            match v.as_u64() {
+                .Some(n) => out.keep_alive_connections = n,
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("keepAliveTimeout") {
+        .Some(v) => {
+            match v.as_u64() {
+                .Some(s) => {
+                    if s > 1_000_000u64 {
+                        out.keep_alive_timeout_ms = s / 1_000_000u64
+                    } else if s > 0u64 {
+                        out.keep_alive_timeout_ms = s * 1_000u64
+                    }
+                }
+                .None => {
+                    match v.as_str() {
+                        .Some(ds) => {
+                            match parse_duration_ms(ds) {
+                                .Some(ms) => { if ms > 0u64 { out.keep_alive_timeout_ms = ms } }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("disableChunkedEncoding") {
+        .Some(v) => {
+            match v.as_bool() {
+                .Some(b) => out.disable_chunked_encoding = b,
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match val.get_view("noTLSVerify") {
+        .Some(v) => {
+            match v.as_bool() {
+                .Some(b) => out.no_tls_verify_requested = b,
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+/// Parses Cloudflare's remote `update-configuration` JSON payload:
+///   `{ "version": N, "config": { "ingress": [...], "originRequest": {...} } }`
+pub fn parse_update_config(body: [u8]) -> IngressConfig fails { TunnelError } {
+    let doc = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        _ => fail TunnelError.BadConfig { msg: "invalid update-configuration JSON" },
+    }
+    let version = match doc.get_view("version") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let rules: Vec<IngressRule> = []
+    match doc.get_view("config") {
+        .Some(cfg_v) => {
+            let global_or = match cfg_v.get_view("originRequest") {
+                .Some(or_v) => parse_origin_request_json(or_v, OriginRequestConfig.default_cfg()),
+                .None => OriginRequestConfig.default_cfg(),
+            }
+            match cfg_v.get_view("ingress") {
+                .Some(ing_v) => {
+                    let n = ing_v.len()
+                    let i: u64 = 0u64
+                    while i < n {
+                        match ing_v.at_view(i) {
+                            .Some(item) => {
+                                let svc_str = match item.get_view("service") {
+                                    .Some(sv) => sv.as_str() ?? "",
+                                    .None => "",
+                                }
+                                if svc_str.len > 0u64 {
+                                    let svc = parse_service_url(svc_str)?
+                                    let hostname = match item.get_view("hostname") {
+                                        .Some(hv) => ascii_lower_str((hv.as_str() ?? "").trim()),
+                                        .None => "",
+                                    }
+                                    let path = match item.get_view("path") {
+                                        .Some(pv) => (pv.as_str() ?? "").trim(),
+                                        .None => "",
+                                    }
+                                    let rule_or = match item.get_view("originRequest") {
+                                        .Some(or_v) => parse_origin_request_json(or_v, global_or),
+                                        .None => OriginRequestConfig.clone_cfg(global_or),
+                                    }
+                                    rules.push(IngressRule {
+                                        hostname,
+                                        path,
+                                        service: svc,
+                                        origin_req: rule_or,
+                                    })
+                                }
+                            }
+                            .None => ()
+                        }
+                        i += 1u64
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    IngressConfig { version, rules }
+}
+
+/// Strips optional `:port` from an HTTP `Host` / `:authority` header and lowercases it.
+pub fn normalize_hostname(host: str) -> str {
+    let low = ascii_lower_str(host.trim())
+    if low.len == 0u64 { return "" }
+    if low.byte(0u64) == 91u8 { // IPv6 `[...]`
+        let i: u64 = 1u64
+        while i < low.len {
+            if low.byte(i) == 93u8 { return low[0u64 .. i + 1u64].clone() }
+            i += 1u64
+        }
+        return low
+    }
+    let i: u64 = 0u64
+    while i < low.len {
+        if low.byte(i) == 58u8 {
+            return low[0u64 .. i].clone()
+        }
+        i += 1u64
+    }
+    low
+}
+
+/// Matches a rule hostname (empty catch-all, exact `a.example.com`, or wildcard `*.example.com`).
+pub fn hostname_matches(pattern: str, req_host: str) -> bool {
+    if pattern.len == 0u64 { return true }
+    let p = ascii_lower_str(pattern.trim())
+    let h = normalize_hostname(req_host)
+    if p == h { return true }
+    if p.starts_with("*.") {
+        let suffix = p[1u64 .. p.len] // ".example.com"
+        if h.len > suffix.len && h.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Matches a Cloudflare ingress path pattern against a request path.
+/// Handles empty catch-all, literal prefixes (`/api`), and common Cloudflare dashboard anchors
+/// (`^/api(/.*)?$`, `^/api/.*`, `^/exact$`).
+pub fn path_matches(pattern: str, req_path: str) -> bool {
+    let p = pattern.trim()
+    if p.len == 0u64 || p == "*" || p == ".*" || p == "^/.*$" || p == "/" {
+        return true
+    }
+    let anchored_start = p.starts_with("^")
+    let clean = if anchored_start { p[1u64 .. p.len].clone() } else { p.clone() }
+    let anchored_end = clean.ends_with("$")
+    if anchored_end {
+        clean = clean[0u64 .. clean.len - 1u64].clone()
+    }
+    if clean.ends_with("(/.*)?") {
+        let base = clean[0u64 .. clean.len - 6u64]
+        return req_path == base || req_path.starts_with("${base}/")
+    }
+    if clean.ends_with("/.*") {
+        let base = clean[0u64 .. clean.len - 2u64] // keeps trailing '/'
+        return req_path.starts_with(base)
+    }
+    if clean.ends_with(".*") {
+        let base = clean[0u64 .. clean.len - 2u64]
+        return req_path.starts_with(base)
+    }
+    if anchored_end {
+        return req_path == clean
+    }
+    req_path.starts_with(clean)
+}
+
+/// Resolves the first matching ingress rule for `(host, path)`.
+pub fn IngressConfig.resolve(cfg: IngressConfig, host: str, path: str) -> Option<ResolvedRoute> {
+    for rule in cfg.rules {
+        if hostname_matches(rule.hostname, host) && path_matches(rule.path, path) {
+            return .Some(ResolvedRoute {
+                service: OriginService.clone_svc(rule.service),
+                origin_req: OriginRequestConfig.clone_cfg(rule.origin_req),
+            })
+        }
+    }
+    .None
+}
+
+/// Validates ingress rules using `cloudflared tunnel ingress validate` semantics.
+/// Fails if rules are empty or lack a catch-all final rule; returns non-fatal warnings.
+pub fn validate_ingress_config(cfg: IngressConfig) -> Vec<str> fails { TunnelError } {
+    if cfg.rules.len() == 0u64 {
+        fail TunnelError.BadConfig { msg: "ingress configuration contains zero rules" }
+    }
+    let last_idx = cfg.rules.len() - 1u64
+    let last = cfg.rules[last_idx]
+    if last.hostname.len > 0u64 || last.path.len > 0u64 {
+        fail TunnelError.BadConfig {
+            msg: "last ingress rule must be a catch-all (no hostname or path), e.g. `- service: http_status:404`",
+        }
+    }
+    let warnings: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cfg.rules.len() {
+        let r = cfg.rules[i]
+        if i < last_idx && r.hostname.len == 0u64 && r.path.len == 0u64 {
+            warnings.push("ingress rule #${i + 1u64} is a catch-all before the final rule; subsequent rules are unreachable")
+        }
+        if r.origin_req.no_tls_verify_requested {
+            warnings.push("rule #${i + 1u64} sets noTLSVerify: true — veind enforces TLS verification; pin your self-signed cert via originRequest.caPool (or --origin-ca-pool)")
+        }
+        i += 1u64
+    }
+    warnings
+}
+
+/// Resolves a test URL (`https://app.example.com/api/v1`) against `cfg`, returning `(1-based rule index, rule)`.
+pub fn match_ingress_url(cfg: IngressConfig, full_url: str) -> Option<(u64, IngressRule)> {
+    let s = full_url.trim()
+    let rest = if ascii_lower_str(s).starts_with("https://") {
+        s[8u64 .. s.len].clone()
+    } else if ascii_lower_str(s).starts_with("http://") {
+        s[7u64 .. s.len].clone()
+    } else {
+        s.clone()
+    }
+    let slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < rest.len {
+        if rest.byte(i) == 47u8 { slash = .Some(i); break }
+        i += 1u64
+    }
+    let (host, raw_path) = match slash {
+        .Some(si) => (rest[0u64 .. si].clone(), rest[si .. rest.len].clone()),
+        .None => (rest.clone(), "/"),
+    }
+    // Strip query string for path matching.
+    let q_pos: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < raw_path.len {
+        if raw_path.byte(k) == 63u8 { q_pos = .Some(k); break }
+        k += 1u64
+    }
+    let path = match q_pos {
+        .Some(qi) => raw_path[0u64 .. qi].clone(),
+        .None => raw_path.clone(),
+    }
+    let idx: u64 = 0u64
+    while idx < cfg.rules.len() {
+        let rule = cfg.rules[idx]
+        if hostname_matches(rule.hostname, host) && path_matches(rule.path, path) {
+            return .Some((idx + 1u64, IngressRule {
+                hostname: rule.hostname.clone(),
+                path: rule.path.clone(),
+                service: OriginService.clone_svc(rule.service),
+                origin_req: OriginRequestConfig.clone_cfg(rule.origin_req),
+            }))
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Formats a human-readable description of an `OriginService` (for startup logs).
+pub fn OriginService.describe(s: OriginService) -> str {
+    match s {
+        .Http { host, port, is_https, base_path } => {
+            let scheme = if is_https { "https" } else { "http" }
+            "${scheme}://${host}:${port}${base_path}"
+        }
+        .Unix { path } => "unix:${path}",
+        .Tcp { host, port } => "tcp://${host}:${port}",
+        .HelloWorld => "hello_world",
+        .HttpStatus { status } => "http_status:${status}",
+    }
+}

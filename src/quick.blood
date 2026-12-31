@@ -1,0 +1,328 @@
+namespace veind
+
+/// Cloudflare Quick Tunnel (`*.trycloudflare.com`) provisioning over pure-Blood TLS 1.3.
+/// Zero Cloudflare account required: `POST https://api.trycloudflare.com/tunnel`.
+pub const QUICK_TUNNEL_HOST: str = "api.trycloudflare.com"
+pub const QUICK_TUNNEL_PORT: u16 = 443u16
+
+@derive(Eq, Show)
+pub struct QuickTunnel {
+    pub hostname: str,
+    pub creds: TunnelCredentials,
+}
+
+/// Parses the JSON body returned by `POST https://api.trycloudflare.com/tunnel`.
+pub fn parse_quick_tunnel_json(body: [u8]) -> QuickTunnel fails { TunnelError } {
+    let doc = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "quick tunnel API returned invalid JSON" },
+    }
+    let ok = match doc.get_view("success") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if !ok {
+        fail TunnelError.QuickTunnel { msg: "quick tunnel API reported success=false" }
+    }
+    let .Some(res) = doc.get_view("result") else {
+        fail TunnelError.QuickTunnel { msg: "quick tunnel API missing result object" }
+    }
+    let id = match res.get_view("id") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let hostname = match res.get_view("hostname") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let account_tag = match res.get_view("account_tag") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let secret = match res.get_view("secret") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if hostname.len == 0u64 || id.len == 0u64 || account_tag.len == 0u64 || secret.len == 0u64 {
+        fail TunnelError.QuickTunnel { msg: "quick tunnel API missing required fields" }
+    }
+    // Build credentials via the JSON parser path so UUID + base64 validation stay shared.
+    let creds_json = "{\"AccountTag\":\"${escape_json_str(account_tag)}\",\"TunnelID\":\"${escape_json_str(id)}\",\"TunnelSecret\":\"${escape_json_str(secret)}\"}"
+    let creds = parse_credentials_json(creds_json)?
+    QuickTunnel {
+        hostname: hostname.trim(),
+        creds,
+    }
+}
+
+/// Decodes an HTTP/1.1 Transfer-Encoding: chunked payload into raw body bytes.
+pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { TunnelError } {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    loop {
+        if pos >= raw.len { break }
+        // Find CRLF terminating chunk-size line.
+        let crlf = find_crlf(raw, pos)
+        let .Some(line_end) = crlf else {
+            fail TunnelError.Protocol { msg: "truncated chunked size line" }
+        }
+        let sz_len = line_end - pos
+        // Strip optional chunk extensions `;...` and whitespace.
+        let hex_end = pos + sz_len
+        let k = pos
+        while k < hex_end {
+            if raw[k] == 59u8 || raw[k] == 32u8 || raw[k] == 9u8 {
+                hex_end = k
+                break
+            }
+            k += 1u64
+        }
+        if hex_end == pos {
+            fail TunnelError.Protocol { msg: "empty chunked size" }
+        }
+        let chunk_sz: u64 = 0u64
+        let h = pos
+        while h < hex_end {
+            let .Some(nib) = std.enc.hex_nibble(raw[h]) else {
+                fail TunnelError.Protocol { msg: "invalid hex digit in chunk size" }
+            }
+            chunk_sz = (chunk_sz << 4) | nib.to_u64()
+            h += 1u64
+        }
+        pos = line_end + 2u64
+        if chunk_sz == 0u64 { break }
+        if pos + chunk_sz + 2u64 > raw.len {
+            fail TunnelError.Protocol { msg: "truncated chunked data" }
+        }
+        out.push_bytes(raw[pos .. pos + chunk_sz])
+        pos += chunk_sz + 2u64
+    }
+    out
+}
+
+priv fn find_crlf(buf: [u8], start: u64) -> Option<u64> {
+    if buf.len < start + 2u64 { return .None }
+    let i = start
+    while i + 1u64 < buf.len {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extracts status code and decoded body bytes from a complete HTTP/1.1 response buffer.
+pub fn parse_http1_response_simple(raw: [u8]) -> (u16, Vec<u8>) fails { TunnelError } {
+    let .Some(hdr_end) = find_header_end(raw) else {
+        fail TunnelError.QuickTunnel { msg: "incomplete HTTP response headers" }
+    }
+    let head_str = try { std.bytes.to_str(raw[0u64 .. hdr_end])? } catch {
+        std.Malformed { .. } => fail TunnelError.QuickTunnel { msg: "non-UTF8 HTTP response headers" },
+    }
+    let status: u16 = 0u16
+    let is_chunked = false
+    let first = true
+    for raw_line in head_str.lines() {
+        let line = raw_line.trim()
+        if first {
+            first = false
+            // Format: HTTP/1.1 200 OK
+            let sp1: u64 = 0u64
+            while sp1 < line.len && line.byte(sp1) != 32u8 { sp1 += 1u64 }
+            if sp1 + 4u64 <= line.len {
+                let code_s = line[sp1 + 1u64 .. sp1 + 4u64]
+                status = (std.num.parse_u64(code_s) ?? 0u64).to_u16()
+            }
+            continue
+        }
+        let low = ascii_lower_str(line)
+        if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+            is_chunked = true
+        }
+    }
+    let body_raw = raw[hdr_end + 4u64 .. raw.len]
+    let body = if is_chunked {
+        decode_chunked_body(body_raw)?
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(body_raw.len)
+        v.push_bytes(body_raw)
+        v
+    }
+    (status, body)
+}
+
+/// Provisions an ephemeral Cloudflare Quick Tunnel (`https://<random>.trycloudflare.com`)
+/// via pure-Blood TLS 1.3 (zero external `curl` or C TLS libraries).
+pub fn create_quick_tunnel(ca_pem_path: str) -> QuickTunnel needs { std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { TunnelError } {
+    let roots = std.sync.Shared.new<tls.TrustStore>(load_origin_trust_store(ca_pem_path)?)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let ips = try { std.sys.Dns.resolve(QUICK_TUNNEL_HOST)? } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "DNS lookup failed for api.trycloudflare.com" },
+    }
+    if ips.len() == 0u64 {
+        fail TunnelError.QuickTunnel { msg: "no DNS records for api.trycloudflare.com" }
+    }
+
+    let sni = try { tls.ServerName.parse(QUICK_TUNNEL_HOST)? } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "invalid SNI" },
+    }
+    let seed_vec = try { std.sys.Random.bytes(32u64)? } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "RNG failure" },
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 { seed[si] = seed_vec[si]; si += 1u64 }
+
+    let addr = try { std.sys.SocketAddr.parse_ip(ips[0], QUICK_TUNNEL_PORT)? } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "invalid IP from DNS" },
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 }))?
+    } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "TCP connect to api.trycloudflare.com:443 failed" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "Poll.open failed" },
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "Poll.register failed" },
+    }
+
+    let conn = try {
+        tls.Tls.open_client(sni, roots, ["http/1.1"], [], seed, std.sys.Clock.wall())?
+    } catch {
+        _ => fail TunnelError.QuickTunnel { msg: "TLS init with api.trycloudflare.com failed" },
+    }
+    let rx = std.bytes.Bytes.with_capacity(16_384u64)
+    let tx = std.bytes.Bytes.with_capacity(4_096u64)
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    loop {
+        let step_res = try { tls_step_bytes(conn, mut rx, mut tx)? } catch {
+            _ => {
+                tls.Tls.close(move conn)
+                fail TunnelError.QuickTunnel { msg: "TLS handshake with api.trycloudflare.com failed" }
+            }
+        }
+        match step_res {
+            tls.Step.Established { peer: _ } => {
+                if tx.len() > 0u64 {
+                    try { std.sys.Net.send(fd, tx.view_of())? } catch {
+                        _ => {
+                            tls.Tls.close(move conn)
+                            fail TunnelError.QuickTunnel { msg: "TLS send failed" }
+                        }
+                    }
+                    tx.clear()
+                }
+                break
+            }
+            tls.Step.ServerEstablished { peer: _ } => {
+                tls.Tls.close(move conn)
+                fail TunnelError.QuickTunnel { msg: "unexpected server handshake state" }
+            }
+            tls.Step.NeedMore => {
+                if tx.len() > 0u64 {
+                    try { std.sys.Net.send(fd, tx.view_of())? } catch {
+                        _ => {
+                            tls.Tls.close(move conn)
+                            fail TunnelError.QuickTunnel { msg: "TLS send failed" }
+                        }
+                    }
+                    tx.clear()
+                }
+                evs.clear()
+                let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(10_000_000_000u64))? } catch {
+                    _ => {
+                        tls.Tls.close(move conn)
+                        fail TunnelError.QuickTunnel { msg: "TLS poll failed" }
+                    }
+                }
+                if n_ev == 0u64 {
+                    tls.Tls.close(move conn)
+                    fail TunnelError.QuickTunnel { msg: "TLS handshake timed out" }
+                }
+                let n = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch {
+                    _ => {
+                        tls.Tls.close(move conn)
+                        fail TunnelError.QuickTunnel { msg: "TLS recv failed" }
+                    }
+                }
+                if n == 0u64 {
+                    tls.Tls.close(move conn)
+                    fail TunnelError.QuickTunnel { msg: "EOF during TLS handshake" }
+                }
+                continue
+            }
+        }
+    }
+
+    let req_txt = "POST /tunnel HTTP/1.1\r\nHost: api.trycloudflare.com\r\nUser-Agent: veind/0.1.0\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let req_bytes: [u8] = req_txt
+    try {
+        tls_seal_bytes(conn, req_bytes, mut tx)?
+        std.sys.Net.send(fd, tx.view_of())?
+        tx.clear()
+    } catch {
+        _ => {
+            tls.Tls.close(move conn)
+            fail TunnelError.QuickTunnel { msg: "failed to send quick tunnel request" }
+        }
+    }
+
+    let plain = std.bytes.Bytes.with_capacity(8_192u64)
+    let deadline_ns = std.sys.Clock.now() + 15_000_000_000u64
+    loop {
+        if std.sys.Clock.now() >= deadline_ns { break }
+        let opened = try { tls_open_record_bytes(conn, mut rx, mut plain, mut tx)? } catch { _ => break }
+        if tx.len() > 0u64 {
+            let _ = try std.sys.Net.send(fd, tx.view_of())
+            tx.clear()
+        }
+        match opened {
+            tls.Opened.Data => {
+                if plain.len() > 65_536u64 { break }
+                continue
+            }
+            tls.Opened.Handled => continue,
+            tls.Opened.PeerClosed => break,
+            tls.Opened.NeedMore => {
+                evs.clear()
+                let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(5_000_000_000u64))? } catch { _ => break }
+                if n_ev == 0u64 { break }
+                let n = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch { _ => break }
+                if n == 0u64 { break }
+                continue
+            }
+        }
+    }
+    let _ = tls_close_notify_bytes(move conn, mut tx)
+    if tx.len() > 0u64 {
+        let _ = try std.sys.Net.send(fd, tx.view_of())
+    }
+
+    let (status, body) = parse_http1_response_simple(plain.view_of())?
+    if status < 200u16 || status >= 300u16 {
+        fail TunnelError.QuickTunnel { msg: "api.trycloudflare.com returned HTTP ${status}" }
+    }
+    parse_quick_tunnel_json(body.view_of())?
+}

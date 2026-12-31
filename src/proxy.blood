@@ -1,0 +1,1239 @@
+namespace veind
+
+// Event-driven `Poll`-multiplexed reverse-proxy upstream pool with HTTP/1.1 & HTTPS TLS 1.3
+// keep-alive connection reuse.
+//
+// Multiplexes HTTP/1.1, HTTPS (pure-Blood TLS 1.3), Unix domain sockets, Server-Sent Events,
+// full-duplex WebSockets, and raw TCP streams directly on each HA worker's single `std.sys.Poller`
+// loop — zero extra OS threads per proxied stream and bounded memory under backpressure.
+
+pub const TOKEN_EDGE: u64 = 1u64
+pub const TOKEN_WAKE: u64 = 2u64
+pub const TOKEN_UPSTREAM_BASE: u64 = 100u64
+
+priv const MAX_UPSTREAMS_PER_CONN: u64 = 128u64
+priv const MAX_IDLE_PER_WORKER: u64 = 64u64
+priv const UPSTREAM_RX_CHUNK: u64 = 16_384u64
+priv const H2_BACKPRESSURE_HIGH: u64 = 131_072u64
+priv const H2_BACKPRESSURE_LOW: u64 = 65_536u64
+
+priv struct IdleConn {
+    pub key: str,
+    pub fd: std.os.Fd,
+    pub is_https: bool,
+    pub tls_conn: Option<tls.Conn>,
+    pub idle_since_ns: u64,
+    pub max_idle_ms: u64,
+}
+
+priv struct UpstreamEntry {
+    pub token: u64,
+    pub h2_stream: u32,
+    pub kind: CfStreamKind,
+    pub fd: std.os.Fd,
+    pub connecting: bool,
+    pub connect_deadline_ns: u64,
+    pub connect_timeout_ms: u64,
+    pub is_https: bool,
+    pub tls_sni: str,
+    pub tls_ca_path: str,
+    pub tls_handshaking: bool,
+    pub tls_conn: Option<tls.Conn>,
+    pub net_rx: std.bytes.Bytes,
+    pub tx_plain: std.bytes.Bytes,
+    pub tx_wire: std.bytes.Bytes,
+    pub tx_off: u64,
+    pub chunked_req: bool,
+    pub req_eof: bool,
+    pub write_shutdown_sent: bool,
+    pub head_sent: bool,
+    pub h2_ended: bool,
+    pub want_write: bool,
+    pub read_paused: bool,
+    pub parser: H1RespParser,
+    pub done: bool,
+    // Keep-alive pool & stale-socket retry metadata
+    pub pool_key: str,
+    pub pool_eligible: bool,
+    pub pool_max_conns: u64,
+    pub pool_idle_ms: u64,
+    pub reused: bool,
+    pub retry_service: Option<OriginService>,
+    pub retry_plain: Vec<u8>,
+}
+
+pub struct UpstreamPool {
+    priv entries: Vec<UpstreamEntry>,
+    priv idle: Vec<IdleConn>,
+    priv next_tok: u64,
+}
+
+pub fn UpstreamPool.new() -> UpstreamPool {
+    UpstreamPool {
+        entries: [],
+        idle: [],
+        next_tok: TOKEN_UPSTREAM_BASE,
+    }
+}
+
+pub fn UpstreamPool.len(p: UpstreamPool) -> u64 {
+    p.entries.len()
+}
+
+pub fn UpstreamPool.idle_len(p: UpstreamPool) -> u64 {
+    p.idle.len()
+}
+
+priv fn make_interest(readable: bool, writable: bool) -> std.sys.Interest {
+    if readable && writable {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if writable {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+priv fn update_entry_interest(mut e: UpstreamEntry, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let need_w = e.connecting || e.tx_off < e.tx_wire.len()
+    let need_r = !e.connecting && !e.read_paused
+    e.want_write = need_w
+    let interest = make_interest(need_r, need_w)
+    let _ = try std.sys.Poll.modify_fd(mut poller, e.fd.borrow(), std.sys.Token { raw: e.token }, interest)
+}
+
+priv fn resolve_target_ip(host: str) -> str needs { std.sys.Dns } fails { TunnelError } {
+    let h = host.trim()
+    if h == "localhost" { return "127.0.0.1" }
+    match try std.sys.SocketAddr.parse_ip(h, 80u16) {
+        .Ok(_) => return h.clone(),
+        .Err(_) => ()
+    }
+    let ips = try { std.sys.Dns.resolve(h)? } catch {
+        _ => fail TunnelError.Dns { msg: "failed to resolve upstream host '${h}'" },
+    }
+    if ips.len() == 0u64 {
+        fail TunnelError.Dns { msg: "no addresses for upstream host '${h}'" }
+    }
+    ips[0].clone()
+}
+
+priv fn send_cf_error(
+    mut h2: http.H2Conn,
+    stream_id: u32,
+    status: u16,
+    msg: str,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) {
+    std.sync.Shared.with(rt.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.upstream_errors_total, 1u64, std.sync.Ordering.Relaxed)
+    })
+    let raw: [u8] = msg
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "text/plain; charset=utf-8"),
+        ("Content-Length", "${raw.len}"),
+    ]
+    let head = build_cf_h2_response_head(status, hdrs, true, false)
+    let _ = try h2.send_headers(stream_id, move head, false, mut h2_tx)
+    let _ = try h2.send_data(stream_id, raw, true, mut h2_tx)
+}
+
+priv fn drop_tls_conn(move opt: Option<tls.Conn>) needs { tls.Tls } {
+    match opt {
+        .Some(c) => tls.Tls.close(move c),
+        .None => ()
+    }
+}
+
+priv fn close_idle_conn(move ic: IdleConn) needs { std.sys.Net, tls.Tls } {
+    drop_tls_conn(move ic.tls_conn)
+    std.sys.Net.close_quiet(move ic.fd)
+}
+
+priv fn drop_idle_opt(move opt: Option<IdleConn>) needs { std.sys.Net, tls.Tls } {
+    match opt {
+        .Some(ic) => close_idle_conn(move ic),
+        .None => ()
+    }
+}
+
+priv fn close_entry(move e: UpstreamEntry) needs { std.sys.Net, tls.Tls } {
+    drop_tls_conn(move e.tls_conn)
+    std.sys.Net.close_quiet(move e.fd)
+}
+
+priv fn start_upstream_tls(mut e: UpstreamEntry) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { TunnelError } {
+    let roots = std.sync.Shared.new<tls.TrustStore>(load_origin_trust_store(e.tls_ca_path)?)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let sni = try { tls.ServerName.parse(e.tls_sni)? } catch {
+        _ => fail TunnelError.Protocol { msg: "invalid upstream TLS SNI '${e.tls_sni}'" },
+    }
+    let seed_vec = try { std.sys.Random.bytes(32u64)? } catch {
+        _ => fail TunnelError.Protocol { msg: "RNG failure" },
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 { seed[i] = seed_vec[i]; i += 1u64 }
+    let conn = try {
+        tls.Tls.open_client(sni, roots, ["http/1.1"], [], seed, std.sys.Clock.wall())?
+    } catch {
+        _ => fail TunnelError.Protocol { msg: "upstream TLS init failed" },
+    }
+    drop_tls_conn(move std.mem.replace(mut e.tls_conn, .Some(move conn)))
+    e.tls_handshaking = true
+    step_upstream_tls_hs(mut e)?
+}
+
+priv fn step_upstream_tls_hs(mut e: UpstreamEntry) needs { tls.Tls } fails { TunnelError } {
+    if !e.tls_handshaking { return }
+    let step_res = match e.tls_conn {
+        .Some(c) => try { tls_step_bytes(c, mut e.net_rx, mut e.tx_wire)? } catch {
+            _ => fail TunnelError.Protocol { msg: "upstream TLS handshake failed" },
+        }
+        .None => return,
+    }
+    match step_res {
+        tls.Step.Established { peer: _ } => {
+            e.tls_handshaking = false
+            flush_plain_into_wire(mut e)?
+        }
+        tls.Step.NeedMore => ()
+        tls.Step.ServerEstablished { peer: _ } => {
+            fail TunnelError.Protocol { msg: "unexpected upstream TLS server state" }
+        }
+    }
+}
+
+priv fn flush_plain_into_wire(mut e: UpstreamEntry) needs { tls.Tls } fails { TunnelError } {
+    if e.tx_plain.len() == 0u64 { return }
+    if !e.is_https {
+        e.tx_wire.push_bytes(e.tx_plain.view_of())
+        e.tx_plain.clear()
+        return
+    }
+    if e.tls_handshaking { return }
+    match e.tls_conn {
+        .Some(c) => {
+            try { tls_seal_bytes(c, e.tx_plain.view_of(), mut e.tx_wire)? } catch {
+                _ => fail TunnelError.Protocol { msg: "upstream TLS seal failed" },
+            }
+            e.tx_plain.clear()
+        }
+        .None => ()
+    }
+}
+
+priv fn find_content_length(headers: Vec<(str, str)>) -> Option<u64> {
+    for pair in headers {
+        let (k, v) = pair
+        if ascii_lower_str(k) == "content-length" {
+            let parsed: Option<u64> = try std.num.parse_u64(v.trim())
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn format_host_header(host: str, port: u16, is_https: bool) -> str {
+    let default_p: u16 = if is_https { 443u16 } else { 80u16 }
+    if port == default_p { host.clone() } else { "${host}:${port}" }
+}
+
+/// Dials a fresh non-blocking socket for `svc`, returning `(fd, connecting)`.
+priv fn dial_origin_service(svc: OriginService) -> (std.os.Fd, bool) needs { std.sys.Net, std.sys.Unix, std.sys.Dns } fails { TunnelError } {
+    match svc {
+        OriginService.Unix { path } => {
+            let ufd = try { std.sys.Unix.connect(path)? } catch {
+                e => fail TunnelError.Io { msg: "unix connect '${path}' failed: ${e}" },
+            }
+            let _ = try std.sys.Net.set_nonblocking(ufd, true)
+            (ufd, false)
+        }
+        OriginService.Tcp { host, port } => {
+            let ip = resolve_target_ip(host)?
+            let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
+                _ => fail TunnelError.BadConfig { msg: "bad TCP address ${ip}:${port}" },
+            }
+            let start = try { std.sys.Net.connect_start(addr)? } catch {
+                e => fail TunnelError.Io { msg: "TCP dial ${ip}:${port} failed: ${e}" },
+            }
+            match start {
+                std.os.TcpConnectStart.Connected { fd } => (fd, false),
+                std.os.TcpConnectStart.InProgress { fd } => (fd, true),
+            }
+        }
+        OriginService.Http { host, port, is_https: _, base_path: _ } => {
+            let ip = resolve_target_ip(host)?
+            let addr = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch {
+                _ => fail TunnelError.BadConfig { msg: "bad HTTP address ${ip}:${port}" },
+            }
+            let start = try { std.sys.Net.connect_start(addr)? } catch {
+                e => fail TunnelError.Io { msg: "upstream dial ${ip}:${port} failed: ${e}" },
+            }
+            match start {
+                std.os.TcpConnectStart.Connected { fd } => (fd, false),
+                std.os.TcpConnectStart.InProgress { fd } => (fd, true),
+            }
+        }
+        _ => fail TunnelError.BadConfig { msg: "service is not dialable" },
+    }
+}
+
+/// Pops the most recently used non-expired idle connection matching `key`.
+priv fn UpstreamPool.take_idle(mut p: UpstreamPool, key: str, now_ns: u64, rt: TunnelRuntime) -> Option<IdleConn> needs { std.sys.Net, tls.Tls } {
+    if p.idle.len() == 0u64 || key.len == 0u64 { return .None }
+    let old = std.mem.replace(mut p.idle, [])
+    // Find the last (LIFO) live matching index by scanning in reverse via a two-pass keep.
+    let match_idx: Option<u64> = .None
+    let idx: u64 = 0u64
+    for ic in old {
+        let age_ns = if now_ns >= ic.idle_since_ns { now_ns - ic.idle_since_ns } else { 0u64 }
+        if ic.key == key && age_ns < ic.max_idle_ms * 1_000_000u64 {
+            match_idx = .Some(idx)
+        }
+        idx += 1u64
+    }
+    let taken: Option<IdleConn> = .None
+    let dropped: i64 = 0i64
+    let cur: u64 = 0u64
+    for ic in move old {
+        let age_ns = if now_ns >= ic.idle_since_ns { now_ns - ic.idle_since_ns } else { 0u64 }
+        let is_target = match match_idx {
+            .Some(mi) => cur == mi,
+            .None => false,
+        }
+        if is_target && taken is .None {
+            drop_idle_opt(move std.mem.replace(mut taken, .Some(move ic)))
+            dropped += 1i64
+        } else if age_ns >= ic.max_idle_ms * 1_000_000u64 {
+            close_idle_conn(move ic)
+            dropped += 1i64
+        } else {
+            p.idle.push(move ic)
+        }
+        cur += 1u64
+    }
+    if dropped > 0i64 {
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_sub(a.upstream_pool_idle, dropped, std.sync.Ordering.Relaxed)
+        })
+    }
+    if taken is .Some(_) {
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.upstream_pool_hits_total, 1u64, std.sync.Ordering.Relaxed)
+        })
+    }
+    taken
+}
+
+/// Returns a clean keep-alive connection into the idle pool, evicting the oldest if at capacity.
+priv fn UpstreamPool.put_idle(
+    mut p: UpstreamPool,
+    key: str,
+    move fd: std.os.Fd,
+    is_https: bool,
+    move tls_conn: Option<tls.Conn>,
+    now_ns: u64,
+    max_idle_ms: u64,
+    max_conns: u64,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, tls.Tls } {
+    let cap = if max_conns < MAX_IDLE_PER_WORKER { max_conns } else { MAX_IDLE_PER_WORKER }
+    if cap == 0u64 || key.len == 0u64 {
+        drop_tls_conn(move tls_conn)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let evicted: i64 = 0i64
+    if p.idle.len() >= cap {
+        let old = std.mem.replace(mut p.idle, [])
+        let skipped = false
+        for ic in move old {
+            if !skipped {
+                close_idle_conn(move ic)
+                skipped = true
+                evicted += 1i64
+            } else {
+                p.idle.push(move ic)
+            }
+        }
+    }
+    p.idle.push(IdleConn {
+        key: key.clone(),
+        fd: move fd,
+        is_https,
+        tls_conn: move tls_conn,
+        idle_since_ns: now_ns,
+        max_idle_ms,
+    })
+    let delta: i64 = 1i64 - evicted
+    if delta != 0i64 {
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.upstream_pool_idle, delta, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+/// Opens a new non-blocking upstream stream (or reuses an idle keep-alive socket) for an incoming Cloudflare H2 request.
+pub fn UpstreamPool.open_stream(
+    mut p: UpstreamPool,
+    stream_id: u32,
+    head: ParsedCfRequestHead,
+    end_stream: bool,
+    route: ResolvedRoute,
+    mut poller: std.sys.Poller,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if p.entries.len() >= MAX_UPSTREAMS_PER_CONN {
+        send_cf_error(mut h2, stream_id, 503u16, "veind: max concurrent upstream streams reached\n", mut h2_tx, rt)
+        return
+    }
+
+    let is_ws = head.kind is CfStreamKind.WebSocket
+    let is_tcp = head.kind is CfStreamKind.Tcp
+
+    // Handle synthetic services without opening any socket.
+    match route.service {
+        OriginService.HelloWorld => {
+            let resp = build_hello_world_response(head.host, head.path)
+            let h2_head = build_cf_h2_response_head(resp.status, resp.headers, false, false)
+            let no_body = head.method == "HEAD" || resp.body.len() == 0u64
+            let _ = try h2.send_headers(stream_id, move h2_head, no_body, mut h2_tx)
+            if !no_body {
+                let _ = try h2.send_data(stream_id, resp.body.view_of(), true, mut h2_tx)
+            }
+            return
+        }
+        OriginService.HttpStatus { status } => {
+            let h2_head = build_cf_h2_response_head(status, [], false, false)
+            let _ = try h2.send_headers(stream_id, move h2_head, true, mut h2_tx)
+            return
+        }
+        _ => ()
+    }
+
+    let ca_path = if route.origin_req.ca_pool_path.len > 0u64 {
+        route.origin_req.ca_pool_path.clone()
+    } else {
+        rt.ca_pem_path.clone()
+    }
+
+    let (is_https, def_host, base_path, tls_sni, pool_key) = match route.service {
+        OriginService.Unix { path } => (false, "localhost", "", "localhost", "u:${path}"),
+        OriginService.Tcp { host, port: _ } => (false, host.clone(), "", host.clone(), ""),
+        OriginService.Http { host, port, is_https: https, base_path: bp } => {
+            let eff_sni = if route.origin_req.origin_server_name.len > 0u64 {
+                route.origin_req.origin_server_name.clone()
+            } else if route.origin_req.match_sni_to_host && head.host.len > 0u64 {
+                normalize_hostname(head.host)
+            } else {
+                host.clone()
+            }
+            let pk = if https {
+                "hs:${host}:${port}|${eff_sni}|${ca_path}"
+            } else {
+                "h:${host}:${port}"
+            }
+            (https, format_host_header(host, port, https), bp.clone(), eff_sni, pk)
+        }
+        _ => (false, "localhost", "", "localhost", ""),
+    }
+
+    let pool_max = route.origin_req.keep_alive_connections
+    let pool_idle_ms = if route.origin_req.keep_alive_timeout_ms > 0u64 { route.origin_req.keep_alive_timeout_ms } else { 90_000u64 }
+    let pool_eligible = !is_tcp && !is_ws && pool_max > 0u64 && pool_key.len > 0u64
+    let now_ns = std.sys.Clock.now()
+
+    // Try reusing an established idle keep-alive socket (including established HTTPS TLS 1.3 session!).
+    let reused_opt: Option<IdleConn> = if pool_eligible {
+        p.take_idle(pool_key, now_ns, rt)
+    } else {
+        Option.None
+    }
+
+    let (fd, connecting, reused, existing_tls) = match move reused_opt {
+        .Some(IdleConn { key: _, fd: ic_fd, is_https: _, tls_conn: ic_tls, idle_since_ns: _, max_idle_ms: _ }) => {
+            (move ic_fd, false, true, move ic_tls)
+        }
+        .None => {
+            match try dial_origin_service(route.service) {
+                .Ok((new_fd, is_conn)) => {
+                    let no_tls: Option<tls.Conn> = .None
+                    (move new_fd, is_conn, false, move no_tls)
+                }
+                .Err(e) => {
+                    send_cf_error(mut h2, stream_id, 502u16, "veind: ${e}\n", mut h2_tx, rt)
+                    return
+                }
+            }
+        }
+    }
+
+    let tok = p.next_tok
+    p.next_tok += 1u64
+
+    let tx_plain = std.bytes.Bytes.with_capacity(2_048u64)
+    let chunked_req = false
+
+    if !is_tcp {
+        let host_hdr = if route.origin_req.http_host_header.len > 0u64 {
+            route.origin_req.http_host_header.clone()
+        } else if head.host.len > 0u64 {
+            head.host.clone()
+        } else {
+            def_host
+        }
+        let method_no_body = head.method == "GET" || head.method == "HEAD" || head.method == "OPTIONS"
+        let cl_opt: Option<u64> = if is_ws {
+            Option.Some(0u64)
+        } else if end_stream {
+            Option.Some(0u64)
+        } else {
+            match find_content_length(head.headers) {
+                .Some(n) => Option.Some(n),
+                .None => if method_no_body { Option.Some(0u64) } else { Option.None },
+            }
+        }
+        if !is_ws && cl_opt is .None {
+            chunked_req = true
+        }
+        serialize_http1_request(
+            head.method,
+            head.raw_path,
+            base_path,
+            host_hdr,
+            head.headers,
+            is_ws,
+            cl_opt,
+            pool_eligible,
+            mut tx_plain,
+        )
+    }
+
+    // Save request bytes when reusing an idle socket so we can transparently retry once if the
+    // upstream closed the idle socket right before our request arrived.
+    let retry_plain: Vec<u8> = []
+    if reused && tx_plain.len() > 0u64 && tx_plain.len() <= 65_536u64 {
+        retry_plain.push_bytes(tx_plain.view_of())
+    }
+    let retry_svc: Option<OriginService> = if reused {
+        Option.Some(OriginService.clone_svc(route.service))
+    } else {
+        Option.None
+    }
+
+    let timeout_ms = if route.origin_req.connect_timeout_ms > 0u64 { route.origin_req.connect_timeout_ms } else { 30_000u64 }
+
+    let entry = UpstreamEntry {
+        token: tok,
+        h2_stream: stream_id,
+        kind: head.kind,
+        fd: move fd,
+        connecting,
+        connect_deadline_ns: now_ns + timeout_ms * 1_000_000u64,
+        connect_timeout_ms: timeout_ms,
+        is_https,
+        tls_sni,
+        tls_ca_path: ca_path,
+        tls_handshaking: false,
+        tls_conn: move existing_tls,
+        net_rx: std.bytes.Bytes.with_capacity(UPSTREAM_RX_CHUNK),
+        tx_plain: move tx_plain,
+        tx_wire: std.bytes.Bytes.with_capacity(4_096u64),
+        tx_off: 0u64,
+        chunked_req,
+        req_eof: end_stream,
+        write_shutdown_sent: false,
+        head_sent: false,
+        h2_ended: false,
+        want_write: false,
+        read_paused: false,
+        parser: H1RespParser.new(head.method == "HEAD"),
+        done: false,
+        pool_key,
+        pool_eligible,
+        pool_max_conns: pool_max,
+        pool_idle_ms,
+        reused,
+        retry_service: move retry_svc,
+        retry_plain,
+    }
+
+    if is_tcp && !entry.connecting {
+        let tcp_head = build_cf_h2_response_head(200u16, [], false, false)
+        let _ = try h2.send_headers(stream_id, move tcp_head, false, mut h2_tx)
+        entry.head_sent = true
+    }
+
+    if !entry.connecting {
+        if entry.is_https && entry.tls_conn is .None {
+            match try start_upstream_tls(mut entry) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    close_entry(move entry)
+                    send_cf_error(mut h2, stream_id, 502u16, "veind: ${e}\n", mut h2_tx, rt)
+                    return
+                }
+            }
+        } else {
+            match try flush_plain_into_wire(mut entry) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    close_entry(move entry)
+                    send_cf_error(mut h2, stream_id, 502u16, "veind: ${e}\n", mut h2_tx, rt)
+                    return
+                }
+            }
+        }
+    }
+
+    // Immediate non-blocking write flush on already-connected (including pooled!) sockets.
+    if !entry.connecting && entry.tx_off < entry.tx_wire.len() {
+        drive_entry_write(mut entry, false, mut poller, mut h2, mut h2_tx, rt)
+        if entry.done {
+            close_entry(move entry)
+            return
+        }
+    }
+
+    let need_w = entry.connecting || entry.tx_off < entry.tx_wire.len()
+    let need_r = !entry.connecting
+    entry.want_write = need_w
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, entry.fd.borrow(), std.sys.Token { raw: entry.token }, make_interest(need_r, need_w))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !reg_ok {
+        close_entry(move entry)
+        send_cf_error(mut h2, stream_id, 502u16, "veind: Poll.register_fd failed\n", mut h2_tx, rt)
+        return
+    }
+
+    std.sync.Shared.with(rt.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.active_streams, 1i64, std.sync.Ordering.Relaxed)
+        if is_ws {
+            let _ = std.sync.Atomic.fetch_add(a.websockets_total, 1u64, std.sync.Ordering.Relaxed)
+        } else if is_tcp {
+            let _ = std.sync.Atomic.fetch_add(a.tcp_streams_total, 1u64, std.sync.Ordering.Relaxed)
+        }
+    })
+    p.entries.push(move entry)
+}
+
+/// Attempts a one-shot fresh redial when a reused keep-alive socket closed before responding.
+/// Returns `true` if the entry was seamlessly re-established on a fresh socket.
+priv fn try_retry_stale_entry(
+    mut e: UpstreamEntry,
+    already_registered: bool,
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if !e.reused || e.head_sent || e.retry_plain.len() == 0u64 { return false }
+    let svc_opt = std.mem.replace(mut e.retry_service, .None)
+    let .Some(svc) = svc_opt else { return false }
+    e.reused = false
+
+    let dial_res = try dial_origin_service(svc)
+    let .Ok((new_fd, connecting)) = dial_res else { return false }
+
+    if already_registered {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, e.fd.borrow())
+    }
+    drop_tls_conn(move std.mem.replace(mut e.tls_conn, .None))
+    e.tls_handshaking = false
+    let old_fd = std.mem.replace(mut e.fd, move new_fd)
+    std.sys.Net.close_quiet(move old_fd)
+
+    e.connecting = connecting
+    e.connect_deadline_ns = std.sys.Clock.now() + e.connect_timeout_ms * 1_000_000u64
+    e.net_rx.clear()
+    e.tx_plain.clear()
+    e.tx_plain.push_bytes(e.retry_plain.view_of())
+    e.tx_wire.clear()
+    e.tx_off = 0u64
+    e.parser = H1RespParser.new(e.parser.req_is_head)
+
+    if !e.connecting {
+        if e.is_https {
+            if (try start_upstream_tls(mut e)) is .Err(_) { return false }
+        } else {
+            if (try flush_plain_into_wire(mut e)) is .Err(_) { return false }
+        }
+    }
+
+    if already_registered {
+        let need_w = e.connecting || e.tx_off < e.tx_wire.len()
+        let need_r = !e.connecting
+        e.want_write = need_w
+        if (try std.sys.Poll.register_fd(mut poller, e.fd.borrow(), std.sys.Token { raw: e.token }, make_interest(need_r, need_w))) is .Err(_) {
+            return false
+        }
+    }
+    true
+}
+
+/// Forwards an inbound HTTP/2 DATA chunk from Cloudflare Edge to the matching upstream socket.
+pub fn UpstreamPool.on_h2_data(
+    mut p: UpstreamPool,
+    stream_id: u32,
+    bytes: [u8],
+    end_stream: bool,
+    mut poller: std.sys.Poller,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        if p.entries[i].h2_stream == stream_id {
+            if bytes.len > 0u64 {
+                std.sync.Shared.with(rt.atomics, { a =>
+                    let _ = std.sync.Atomic.fetch_add(a.bytes_rx_total, bytes.len, std.sync.Ordering.Relaxed)
+                })
+                if p.entries[i].chunked_req {
+                    append_http1_chunk(bytes, mut p.entries[i].tx_plain)
+                } else {
+                    p.entries[i].tx_plain.push_bytes(bytes)
+                }
+                if p.entries[i].reused && p.entries[i].retry_plain.len() + bytes.len <= 65_536u64 {
+                    if p.entries[i].chunked_req {
+                        let tmp = std.bytes.Bytes.with_capacity(bytes.len + 16u64)
+                        append_http1_chunk(bytes, mut tmp)
+                        p.entries[i].retry_plain.push_bytes(tmp.view_of())
+                    } else {
+                        p.entries[i].retry_plain.push_bytes(bytes)
+                    }
+                } else if p.entries[i].reused {
+                    // Body too large to buffer for stale retry.
+                    p.entries[i].retry_plain.clear()
+                }
+            }
+            if end_stream {
+                p.entries[i].req_eof = true
+                if p.entries[i].chunked_req {
+                    append_http1_chunk_end(mut p.entries[i].tx_plain)
+                    if p.entries[i].reused && p.entries[i].retry_plain.len() > 0u64 {
+                        p.entries[i].retry_plain.push_bytes(b"0\r\n\r\n")
+                    }
+                }
+            }
+            if !p.entries[i].connecting {
+                match try flush_plain_into_wire(mut p.entries[i]) {
+                    .Ok(_) => ()
+                    .Err(_) => {
+                        p.entries[i].done = true
+                        if !p.entries[i].head_sent {
+                            send_cf_error(mut h2, stream_id, 502u16, "veind: upstream TLS write failed\n", mut h2_tx, rt)
+                        } else {
+                            h2.reset(stream_id, .Internal, mut h2_tx)
+                        }
+                        p.prune_done(mut poller, rt)
+                        return
+                    }
+                }
+            }
+            if !p.entries[i].connecting && p.entries[i].tx_off < p.entries[i].tx_wire.len() {
+                drive_entry_write(mut p.entries[i], true, mut poller, mut h2, mut h2_tx, rt)
+            }
+            if p.entries[i].done {
+                p.prune_done(mut poller, rt)
+            } else {
+                update_entry_interest(mut p.entries[i], mut poller)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Aborts and closes the upstream socket when Cloudflare sends RST_STREAM.
+pub fn UpstreamPool.on_h2_reset(mut p: UpstreamPool, stream_id: u32, mut poller: std.sys.Poller, rt: TunnelRuntime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        if p.entries[i].h2_stream == stream_id {
+            p.entries[i].pool_eligible = false
+            p.entries[i].done = true
+            p.prune_done(mut poller, rt)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn drive_entry_write(
+    mut e: UpstreamEntry,
+    is_registered: bool,
+    mut poller: std.sys.Poller,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    while e.tx_off < e.tx_wire.len() {
+        match try std.sys.Net.send_from(e.fd, e.tx_wire, e.tx_off) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                e.tx_off += n
+            }
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    break
+                }
+                if try_retry_stale_entry(mut e, is_registered, mut poller) {
+                    if !e.connecting && e.tx_off < e.tx_wire.len() {
+                        continue
+                    }
+                    return
+                }
+                e.pool_eligible = false
+                e.done = true
+                if !e.head_sent {
+                    send_cf_error(mut h2, e.h2_stream, 502u16, "veind: upstream write failed: ${err}\n", mut h2_tx, rt)
+                } else if !e.h2_ended {
+                    h2.reset(e.h2_stream, .Internal, mut h2_tx)
+                }
+                return
+            }
+        }
+    }
+    if e.tx_off >= e.tx_wire.len() {
+        e.tx_wire.clear()
+        e.tx_off = 0u64
+        if e.req_eof && !e.write_shutdown_sent && (e.kind is CfStreamKind.Tcp || e.kind is CfStreamKind.WebSocket) && !e.is_https {
+            e.write_shutdown_sent = true
+            let _ = try std.sys.Net.shutdown_write(e.fd)
+        }
+    } else if e.tx_off >= 32_768u64 {
+        let rem = e.tx_wire.len() - e.tx_off
+        let tmp: Vec<u8> = Vec.with_capacity(rem)
+        tmp.push_bytes(e.tx_wire.view_of()[e.tx_off .. e.tx_wire.len()])
+        e.tx_wire.clear()
+        e.tx_wire.push_bytes(tmp.view_of())
+        e.tx_off = 0u64
+    }
+}
+
+priv fn emit_parsed_http_events(
+    mut e: UpstreamEntry,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) {
+    loop {
+        match e.parser.next() {
+            H1RespEvent.NeedMore => break,
+            H1RespEvent.Head { head } => {
+                let h2_head = build_cf_h2_response_head(head.status, head.headers, false, false)
+                let end_on_head = head.no_body
+                let ok = try {
+                    h2.send_headers(e.h2_stream, move h2_head, end_on_head, mut h2_tx)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                e.head_sent = true
+                if !ok {
+                    e.pool_eligible = false
+                    e.done = true
+                    return
+                }
+                if end_on_head {
+                    e.h2_ended = true
+                    e.done = true
+                    return
+                }
+            }
+            H1RespEvent.Data { bytes } => {
+                if bytes.len() > 0u64 {
+                    std.sync.Shared.with(rt.atomics, { a =>
+                        let _ = std.sync.Atomic.fetch_add(a.bytes_tx_total, bytes.len(), std.sync.Ordering.Relaxed)
+                    })
+                    let ok = try {
+                        h2.send_data(e.h2_stream, bytes.view_of(), false, mut h2_tx)?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    if !ok {
+                        e.pool_eligible = false
+                        e.done = true
+                        return
+                    }
+                }
+            }
+            H1RespEvent.End => {
+                if e.head_sent && !e.h2_ended {
+                    let _ = try h2.send_data(e.h2_stream, b"", true, mut h2_tx)
+                    e.h2_ended = true
+                }
+                e.done = true
+                return
+            }
+            H1RespEvent.Error { msg } => {
+                e.pool_eligible = false
+                if !e.head_sent {
+                    send_cf_error(mut h2, e.h2_stream, 502u16, "veind: ${msg}\n", mut h2_tx, rt)
+                } else if !e.h2_ended {
+                    h2.reset(e.h2_stream, .Internal, mut h2_tx)
+                }
+                e.done = true
+                return
+            }
+        }
+    }
+}
+
+priv fn feed_upstream_plaintext(
+    mut e: UpstreamEntry,
+    chunk: [u8],
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) {
+    if chunk.len == 0u64 { return }
+    if e.kind is CfStreamKind.Tcp {
+        if !e.head_sent {
+            let tcp_head = build_cf_h2_response_head(200u16, [], false, false)
+            let _ = try h2.send_headers(e.h2_stream, move tcp_head, false, mut h2_tx)
+            e.head_sent = true
+        }
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.bytes_tx_total, chunk.len, std.sync.Ordering.Relaxed)
+        })
+        let ok = try {
+            h2.send_data(e.h2_stream, chunk, false, mut h2_tx)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok { e.done = true }
+        return
+    }
+    e.parser.feed(chunk)
+    emit_parsed_http_events(mut e, mut h2, mut h2_tx, rt)
+}
+
+priv fn handle_upstream_eof(
+    mut e: UpstreamEntry,
+    mut poller: std.sys.Poller,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if e.kind is CfStreamKind.Tcp {
+        if e.head_sent && !e.h2_ended {
+            let _ = try h2.send_data(e.h2_stream, b"", true, mut h2_tx)
+            e.h2_ended = true
+        }
+        e.pool_eligible = false
+        e.done = true
+        return
+    }
+    emit_parsed_http_events(mut e, mut h2, mut h2_tx, rt)
+    if e.done { return }
+    // Transparently retry once if a pooled keep-alive socket hit EOF before sending response headers.
+    if !e.head_sent && e.parser.buf.len() == 0u64 && try_retry_stale_entry(mut e, true, mut poller) {
+        return
+    }
+    let clean = e.parser.on_eof()
+    e.pool_eligible = false
+    if !e.head_sent {
+        send_cf_error(mut h2, e.h2_stream, 502u16, "veind: upstream closed connection before response headers\n", mut h2_tx, rt)
+    } else if clean && !e.h2_ended {
+        let _ = try h2.send_data(e.h2_stream, b"", true, mut h2_tx)
+        e.h2_ended = true
+    } else if !e.h2_ended {
+        h2.reset(e.h2_stream, .Internal, mut h2_tx)
+    }
+    e.done = true
+}
+
+priv fn drive_entry_read(
+    mut e: UpstreamEntry,
+    mut poller: std.sys.Poller,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let rounds: u64 = 0u64
+    while !e.done && rounds < 4u64 {
+        rounds += 1u64
+        if h2.queued_out(e.h2_stream) > H2_BACKPRESSURE_HIGH {
+            e.read_paused = true
+            break
+        }
+        match try std.sys.Net.recv_upto(e.fd, mut e.net_rx, UPSTREAM_RX_CHUNK) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    handle_upstream_eof(mut e, mut poller, mut h2, mut h2_tx, rt)
+                    return
+                }
+                if e.is_https {
+                    if e.tls_handshaking {
+                        match try step_upstream_tls_hs(mut e) {
+                            .Ok(_) => ()
+                            .Err(err) => {
+                                e.pool_eligible = false
+                                if !e.head_sent {
+                                    send_cf_error(mut h2, e.h2_stream, 502u16, "veind: ${err}\n", mut h2_tx, rt)
+                                }
+                                e.done = true
+                                return
+                            }
+                        }
+                        if e.tls_handshaking { break }
+                    }
+                    let plain = std.bytes.Bytes.with_capacity(UPSTREAM_RX_CHUNK)
+                    let peer_closed = false
+                    let tls_failed = false
+                    loop {
+                        let open_res: Option<Result<tls.Opened, tls.Error>> = match e.tls_conn {
+                            .Some(c) => .Some(try tls_open_record_bytes(c, mut e.net_rx, mut plain, mut e.tx_wire))
+                            .None => .None
+                        }
+                        match open_res {
+                            .Some(.Ok(tls.Opened.Data)) => {
+                                feed_upstream_plaintext(mut e, plain.view_of(), mut h2, mut h2_tx, rt)
+                                plain.clear()
+                                if e.done { break }
+                                continue
+                            }
+                            .Some(.Ok(tls.Opened.Handled)) => continue,
+                            .Some(.Ok(tls.Opened.PeerClosed)) => { peer_closed = true; break }
+                            .Some(.Ok(tls.Opened.NeedMore)) => break,
+                            .Some(.Err(_)) => { tls_failed = true; break }
+                            .None => break,
+                        }
+                    }
+                    if tls_failed {
+                        if !e.head_sent && try_retry_stale_entry(mut e, true, mut poller) {
+                            return
+                        }
+                        e.pool_eligible = false
+                        if !e.head_sent {
+                            send_cf_error(mut h2, e.h2_stream, 502u16, "veind: upstream TLS read error\n", mut h2_tx, rt)
+                        } else if !e.h2_ended {
+                            h2.reset(e.h2_stream, .Internal, mut h2_tx)
+                        }
+                        e.done = true
+                        return
+                    }
+                    if peer_closed && !e.done {
+                        handle_upstream_eof(mut e, mut poller, mut h2, mut h2_tx, rt)
+                        return
+                    }
+                } else {
+                    let chunk: Vec<u8> = Vec.with_capacity(e.net_rx.len())
+                    chunk.push_bytes(e.net_rx.view_of())
+                    e.net_rx.clear()
+                    feed_upstream_plaintext(mut e, chunk.view_of(), mut h2, mut h2_tx, rt)
+                }
+            }
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    break
+                }
+                if !e.head_sent && try_retry_stale_entry(mut e, true, mut poller) {
+                    return
+                }
+                e.pool_eligible = false
+                if !e.head_sent {
+                    send_cf_error(mut h2, e.h2_stream, 502u16, "veind: upstream read failed: ${err}\n", mut h2_tx, rt)
+                } else if !e.h2_ended {
+                    h2.reset(e.h2_stream, .Internal, mut h2_tx)
+                }
+                e.done = true
+                return
+            }
+        }
+    }
+}
+
+/// Processes a single `PollEvent` belonging to an upstream socket (`ev.token.raw >= TOKEN_UPSTREAM_BASE`).
+pub fn UpstreamPool.on_poll_event(
+    mut p: UpstreamPool,
+    ev: std.sys.PollEvent,
+    mut poller: std.sys.Poller,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        if p.entries[i].token == ev.token.raw {
+            if p.entries[i].connecting {
+                if ev.writable || ev.error || ev.hangup {
+                    match try std.sys.Net.connect_finish(p.entries[i].fd) {
+                        .Ok(_) => {
+                            p.entries[i].connecting = false
+                            if p.entries[i].kind is CfStreamKind.Tcp && !p.entries[i].head_sent {
+                                let tcp_head = build_cf_h2_response_head(200u16, [], false, false)
+                                let _ = try h2.send_headers(p.entries[i].h2_stream, move tcp_head, false, mut h2_tx)
+                                p.entries[i].head_sent = true
+                            }
+                            if p.entries[i].is_https {
+                                match try start_upstream_tls(mut p.entries[i]) {
+                                    .Ok(_) => ()
+                                    .Err(e) => {
+                                        p.entries[i].pool_eligible = false
+                                        send_cf_error(mut h2, p.entries[i].h2_stream, 502u16, "veind: ${e}\n", mut h2_tx, rt)
+                                        p.entries[i].done = true
+                                    }
+                                }
+                            } else {
+                                let _ = try flush_plain_into_wire(mut p.entries[i])
+                            }
+                        }
+                        .Err(e) => {
+                            p.entries[i].pool_eligible = false
+                            send_cf_error(mut h2, p.entries[i].h2_stream, 502u16, "veind: upstream connect failed: ${e}\n", mut h2_tx, rt)
+                            p.entries[i].done = true
+                        }
+                    }
+                }
+            }
+            if !p.entries[i].done && !p.entries[i].connecting {
+                if ev.writable && p.entries[i].tx_off < p.entries[i].tx_wire.len() {
+                    drive_entry_write(mut p.entries[i], true, mut poller, mut h2, mut h2_tx, rt)
+                }
+                if !p.entries[i].done && !p.entries[i].connecting && (ev.readable || ev.hangup || ev.error) {
+                    drive_entry_read(mut p.entries[i], mut poller, mut h2, mut h2_tx, rt)
+                }
+                if !p.entries[i].done && !p.entries[i].connecting && p.entries[i].tx_off < p.entries[i].tx_wire.len() {
+                    drive_entry_write(mut p.entries[i], true, mut poller, mut h2, mut h2_tx, rt)
+                }
+            }
+            if p.entries[i].done {
+                p.prune_done(mut poller, rt)
+            } else {
+                update_entry_interest(mut p.entries[i], mut poller)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Checks connect timeouts, evicts expired idle keep-alive sockets, and unpauses backpressured readers.
+pub fn UpstreamPool.tick(
+    mut p: UpstreamPool,
+    now_ns: u64,
+    mut poller: std.sys.Poller,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    rt: TunnelRuntime,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let any_done = false
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        if (p.entries[i].connecting || p.entries[i].tls_handshaking) && now_ns >= p.entries[i].connect_deadline_ns {
+            p.entries[i].pool_eligible = false
+            if !p.entries[i].head_sent {
+                send_cf_error(mut h2, p.entries[i].h2_stream, 504u16, "veind: upstream connect timed out\n", mut h2_tx, rt)
+            }
+            p.entries[i].done = true
+            any_done = true
+        } else if p.entries[i].read_paused && h2.queued_out(p.entries[i].h2_stream) <= H2_BACKPRESSURE_LOW {
+            p.entries[i].read_paused = false
+            update_entry_interest(mut p.entries[i], mut poller)
+        }
+        i += 1u64
+    }
+    if any_done {
+        p.prune_done(mut poller, rt)
+    }
+
+    // Evict expired idle keep-alive connections.
+    if p.idle.len() > 0u64 {
+        let old = std.mem.replace(mut p.idle, [])
+        let evicted: i64 = 0i64
+        for ic in move old {
+            let age_ns = if now_ns >= ic.idle_since_ns { now_ns - ic.idle_since_ns } else { 0u64 }
+            if age_ns >= ic.max_idle_ms * 1_000_000u64 {
+                close_idle_conn(move ic)
+                evicted += 1i64
+            } else {
+                p.idle.push(move ic)
+            }
+        }
+        if evicted > 0i64 {
+            std.sync.Shared.with(rt.atomics, { a =>
+                let _ = std.sync.Atomic.fetch_sub(a.upstream_pool_idle, evicted, std.sync.Ordering.Relaxed)
+            })
+        }
+    }
+}
+
+priv fn UpstreamPool.prune_done(mut p: UpstreamPool, mut poller: std.sys.Poller, rt: TunnelRuntime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let old_entries = std.mem.replace(mut p.entries, [])
+    let closed: i64 = 0i64
+    let now_ns = std.sys.Clock.now()
+    for entry in move old_entries {
+        if entry.done {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, entry.fd.borrow())
+            let can_pool = entry.pool_eligible
+                && entry.req_eof
+                && entry.h2_ended
+                && entry.parser.can_reuse
+                && (entry.parser.mode is H1BodyMode.Done)
+                && entry.parser.buf.len() == 0u64
+                && entry.net_rx.len() == 0u64
+                && entry.tx_off >= entry.tx_wire.len()
+                && entry.tx_plain.len() == 0u64
+                && !entry.tls_handshaking
+                && (!entry.is_https || entry.tls_conn is .Some(_))
+                && entry.pool_max_conns > 0u64
+            if can_pool {
+                p.put_idle(
+                    entry.pool_key,
+                    move entry.fd,
+                    entry.is_https,
+                    move entry.tls_conn,
+                    now_ns,
+                    entry.pool_idle_ms,
+                    entry.pool_max_conns,
+                    rt,
+                )
+            } else {
+                drop_tls_conn(move entry.tls_conn)
+                std.sys.Net.close_quiet(move entry.fd)
+            }
+            closed += 1i64
+        } else {
+            p.entries.push(move entry)
+        }
+    }
+    if closed > 0i64 {
+        std.sync.Shared.with(rt.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_sub(a.active_streams, closed, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+/// Consumes the pool, deregistering and closing all active and idle upstream sockets.
+pub fn UpstreamPool.close_all(move p: UpstreamPool, mut poller: std.sys.Poller, rt: TunnelRuntime) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let closed: i64 = 0i64
+    for entry in move p.entries {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, entry.fd.borrow())
+        close_entry(move entry)
+        closed += 1i64
+    }
+    let idle_closed: i64 = 0i64
+    for ic in move p.idle {
+        close_idle_conn(move ic)
+        idle_closed += 1i64
+    }
+    if closed > 0i64 || idle_closed > 0i64 {
+        std.sync.Shared.with(rt.atomics, { a =>
+            if closed > 0i64 {
+                let _ = std.sync.Atomic.fetch_sub(a.active_streams, closed, std.sync.Ordering.Relaxed)
+            }
+            if idle_closed > 0i64 {
+                let _ = std.sync.Atomic.fetch_sub(a.upstream_pool_idle, idle_closed, std.sync.Ordering.Relaxed)
+            }
+        })
+    }
+}

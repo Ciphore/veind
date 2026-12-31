@@ -1,0 +1,215 @@
+namespace veind
+
+/// Cloudflare Tunnel authentication credentials parsed from:
+/// - A base64 connector token (`--token`, `--token-file`, `TUNNEL_TOKEN`):
+///   `{ "a": "<accountTag>", "t": "<uuid>", "s": "<base64 secret>", "e": "<optional endpoint>" }`
+/// - A `cloudflared` credentials JSON file (`--credentials-file`):
+///   `{ "AccountTag": "...", "TunnelID": "<uuid>", "TunnelSecret": "<base64>", "Endpoint": "..." }`
+/// - Or an ephemeral Quick Tunnel API response (`create_quick_tunnel`).
+@derive(Eq, Show)
+pub struct TunnelCredentials {
+    pub account_tag: str,
+    pub tunnel_id: [u8; 16],
+    pub tunnel_id_str: str,
+    pub tunnel_secret: Vec<u8>,
+    pub endpoint: str,
+}
+
+/// Parses a standard RFC 4122 UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into 16 bytes.
+pub fn parse_uuid(s: str) -> [u8; 16] fails { TunnelError } {
+    let t = s.trim()
+    if t.len != 36u64 {
+        fail TunnelError.BadToken { msg: "UUID must be 36 chars" }
+    }
+    if t.byte(8u64) != 45u8 || t.byte(13u64) != 45u8 || t.byte(18u64) != 45u8 || t.byte(23u64) != 45u8 {
+        fail TunnelError.BadToken { msg: "UUID hyphens misplaced" }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let si: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < 16u64 {
+        if si == 8u64 || si == 13u64 || si == 18u64 || si == 23u64 {
+            si += 1u64
+            continue
+        }
+        let hi_opt = std.enc.hex_nibble(t.byte(si))
+        let lo_opt = std.enc.hex_nibble(t.byte(si + 1u64))
+        let .Some(hi) = hi_opt else { fail TunnelError.BadToken { msg: "UUID bad hex digit" } }
+        let .Some(lo) = lo_opt else { fail TunnelError.BadToken { msg: "UUID bad hex digit" } }
+        out[oi] = (hi << 4) | lo
+        si += 2u64
+        oi += 1u64
+    }
+    out
+}
+
+/// Decodes a standard or unpadded base64 string into bytes.
+priv fn decode_b64_flexible(raw: str, err_msg: str) -> Vec<u8> fails { TunnelError } {
+    let t = raw.trim()
+    match try std.enc.base64_decode_vec(t, std.enc.Base64.Standard) {
+        .Ok(v) => v,
+        .Err(_) => {
+            try {
+                std.enc.base64_decode_vec(t, std.enc.Base64.StandardNoPad)?
+            } catch {
+                std.Malformed { .. } => fail TunnelError.BadToken { msg: err_msg.clone() },
+            }
+        }
+    }
+}
+
+priv fn build_credentials(
+    account_tag: str,
+    tunnel_id_str: str,
+    secret_b64: str,
+    endpoint: str,
+) -> TunnelCredentials fails { TunnelError } {
+    let acct = account_tag.trim()
+    let tid_s = tunnel_id_str.trim()
+    let ep = endpoint.trim()
+    let tunnel_id = parse_uuid(tid_s)?
+    let tunnel_secret = decode_b64_flexible(secret_b64, "tunnel secret base64 decode failed")?
+    if acct.len == 0u64 || tunnel_secret.len() == 0u64 {
+        fail TunnelError.BadToken { msg: "account tag or tunnel secret empty" }
+    }
+    TunnelCredentials {
+        account_tag: acct,
+        tunnel_id,
+        tunnel_id_str: tid_s,
+        tunnel_secret,
+        endpoint: ep,
+    }
+}
+
+/// Decodes a Cloudflare Tunnel connector token (`eyJ...`, base64-encoded JSON).
+pub fn parse_token(raw: str) -> TunnelCredentials fails { TunnelError } {
+    let trimmed = raw.trim()
+    if trimmed.len == 0u64 {
+        fail TunnelError.BadToken { msg: "empty tunnel token" }
+    }
+    let json_bytes = decode_b64_flexible(trimmed, "token base64 decode failed")?
+    let doc = try {
+        std.json.Value.parse_bytes(json_bytes.view_of())?
+    } catch {
+        _ => fail TunnelError.BadToken { msg: "token JSON parse failed" },
+    }
+    if !doc.is_object() {
+        fail TunnelError.BadToken { msg: "token JSON must be object" }
+    }
+    let account_tag = match doc.get_view("a") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail TunnelError.BadToken { msg: "missing string field a" },
+        },
+        .None => fail TunnelError.BadToken { msg: "missing field a" },
+    }
+    let tunnel_id_str = match doc.get_view("t") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail TunnelError.BadToken { msg: "missing string field t" },
+        },
+        .None => fail TunnelError.BadToken { msg: "missing field t" },
+    }
+    let secret_b64 = match doc.get_view("s") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail TunnelError.BadToken { msg: "missing string field s" },
+        },
+        .None => fail TunnelError.BadToken { msg: "missing field s" },
+    }
+    let endpoint = match doc.get_view("e") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+    build_credentials(account_tag, tunnel_id_str, secret_b64, endpoint)?
+}
+
+/// Parses a `cloudflared` credentials JSON document (`AccountTag`, `TunnelID`, `TunnelSecret`).
+/// Also accepts snake_case (`account_tag`, `tunnel_id`, `tunnel_secret`) for convenience.
+pub fn parse_credentials_json(raw: str) -> TunnelCredentials fails { TunnelError } {
+    let trimmed = raw.trim()
+    if trimmed.len == 0u64 {
+        fail TunnelError.BadToken { msg: "empty credentials JSON" }
+    }
+    let raw_b: [u8] = trimmed
+    let doc = try {
+        std.json.Value.parse_bytes(raw_b)?
+    } catch {
+        _ => fail TunnelError.BadToken { msg: "credentials JSON parse failed" },
+    }
+    if !doc.is_object() {
+        fail TunnelError.BadToken { msg: "credentials JSON must be object" }
+    }
+    let account_tag = match doc.get_view("AccountTag") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match doc.get_view("account_tag") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+    let tunnel_id_str = match doc.get_view("TunnelID") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match doc.get_view("tunnel_id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+    let secret_b64 = match doc.get_view("TunnelSecret") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match doc.get_view("tunnel_secret") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+    let endpoint = match doc.get_view("Endpoint") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match doc.get_view("endpoint") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+    }
+    if account_tag.len == 0u64 {
+        fail TunnelError.BadToken { msg: "missing AccountTag" }
+    }
+    if tunnel_id_str.len == 0u64 {
+        fail TunnelError.BadToken { msg: "missing TunnelID" }
+    }
+    if secret_b64.len == 0u64 {
+        fail TunnelError.BadToken { msg: "missing TunnelSecret" }
+    }
+    build_credentials(account_tag, tunnel_id_str, secret_b64, endpoint)?
+}
+
+/// Reads and parses a `--token-file` without logging secret contents.
+pub fn load_token_file(path: str) -> TunnelCredentials needs { std.sys.Fs } fails { TunnelError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail TunnelError.Io { msg: "failed to read token file" },
+    }
+    parse_token(raw)?
+}
+
+/// Reads and parses a `cloudflared` `--credentials-file` JSON without logging secret contents.
+pub fn load_credentials_file(path: str) -> TunnelCredentials needs { std.sys.Fs } fails { TunnelError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail TunnelError.Io { msg: "failed to read credentials file" },
+    }
+    parse_credentials_json(raw)?
+}
+
+/// Clones a `TunnelCredentials` value (for handing to HA connection workers).
+pub fn TunnelCredentials.clone_creds(c: TunnelCredentials) -> TunnelCredentials {
+    TunnelCredentials {
+        account_tag: c.account_tag.clone(),
+        tunnel_id: c.tunnel_id,
+        tunnel_id_str: c.tunnel_id_str.clone(),
+        tunnel_secret: c.tunnel_secret.clone(),
+        endpoint: c.endpoint.clone(),
+    }
+}

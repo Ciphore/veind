@@ -1,0 +1,701 @@
+namespace veind
+
+pub const VEIND_VERSION: str = "0.1.0"
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(2_560u64)
+    b.push_str("veind ${VEIND_VERSION} — zero-GC Cloudflare Tunnel daemon in pure Blood\n\n")
+    b.push_str("USAGE:\n")
+    b.push_str("  veind run [OPTIONS]                       Run a named Cloudflare Tunnel\n")
+    b.push_str("  veind quick [OPTIONS]                     Start a free ephemeral *.trycloudflare.com tunnel\n")
+    b.push_str("  veind tunnel run [OPTIONS]                Drop-in cloudflared alias for `veind run`\n")
+    b.push_str("  veind tunnel --url <SERVICE> [OPTIONS]    Drop-in cloudflared alias for `veind quick`\n")
+    b.push_str("  veind tunnel ingress validate -c <FILE>   Validate local YAML ingress rules\n")
+    b.push_str("  veind tunnel ingress rule <URL> -c <FILE> Test which ingress rule matches a URL\n")
+    b.push_str("  veind version                             Print version information\n\n")
+    b.push_str("OPTIONS:\n")
+    b.push_str("  -c, --config <PATH>            cloudflared-compatible YAML config file ($$TUNNEL_CONFIG)\n")
+    b.push_str("  --token <TOKEN>                Cloudflare Tunnel connector token ($$TUNNEL_TOKEN)\n")
+    b.push_str("  --token-file <PATH>            Read connector token from file ($$TUNNEL_TOKEN_FILE)\n")
+    b.push_str("  --credentials-file <PATH>      Read cloudflared credentials JSON file ($$TUNNEL_CRED_FILE)\n")
+    b.push_str("  --url <SERVICE>                Origin service: http://, https://, unix:/path,\n")
+    b.push_str("                                 tcp://, ssh://, rdp://, smb://, hello_world, http_status:NNN ($$TUNNEL_URL)\n")
+    b.push_str("  --ha, --ha-connections <1..4>  HA edge connections, default 4 run / 2 quick ($$TUNNEL_HA_CONNECTIONS)\n")
+    b.push_str("  --region <REGION>              Cloudflare edge region, e.g. `us` ($$TUNNEL_REGION)\n")
+    b.push_str("  --edge-ip-version <auto|4|6>   Edge IP family preference, default auto ($$TUNNEL_EDGE_IP_VERSION)\n")
+    b.push_str("  --grace-period <DURATION>      Drain window on SIGINT/SIGTERM, default 30s ($$TUNNEL_GRACE_PERIOD)\n")
+    b.push_str("  --host-header <HOST>           Override Host header sent to origin (--http-host-header)\n")
+    b.push_str("  --origin-server-name <SNI>     Override TLS SNI sent to https:// origin\n")
+    b.push_str("  --match-sni-to-host            Set https:// origin TLS SNI from incoming Host header\n")
+    b.push_str("  --origin-ca <PEM>              Custom CA or pinned self-signed cert (--origin-ca-pool, $$TUNNEL_ORIGIN_CA_POOL)\n")
+    b.push_str("  --metrics <HOST:PORT>          Expose Prometheus /metrics and /ready ($$TUNNEL_METRICS)\n")
+    b.push_str("  --loglevel <LVL>               debug | info | warn | error, default info ($$TUNNEL_LOGLEVEL)\n")
+    b.push_str("  --output <text|json>           Log output format, default text ($$TUNNEL_LOG_OUTPUT)\n")
+    b.push_str("  --protocol <http2|auto>        Accepted for cloudflared compatibility ($$TUNNEL_TRANSPORT_PROTOCOL)\n")
+    b.push_str("  --no-autoupdate                Accepted as no-op for drop-in cloudflared scripts\n")
+    b.push_str("  --no-color                     Disable ANSI color output (also honors $$NO_COLOR)\n")
+    b.push_str("  -q, --quiet                    Suppress operational logs\n")
+    b.push_str("  -h, --help                     Show this help message\n\n")
+    b.push_str("SIGNALS:\n")
+    b.push_str("  SIGHUP                         Hot-reload local --config YAML ingress rules with zero downtime\n")
+    b.push_str("  SIGINT / SIGTERM               Unregister edge connections and drain active streams (--grace-period)\n\n")
+    b.push_str("EXAMPLES:\n")
+    b.push_str("  veind quick --url http://127.0.0.1:3000\n")
+    b.push_str("  veind quick --url http://127.0.0.1:3000 --output json\n")
+    b.push_str("  veind run --config /etc/veind/config.yml\n")
+    b.push_str("  veind tunnel run --token \"$$TUNNEL_TOKEN\" --metrics 127.0.0.1:20241\n")
+    b.push_str("  veind tunnel ingress rule https://api.example.com/v1/health -c config.yml\n")
+    let msg = try { std.bytes.to_str(b.view_of())? } catch { _ => "" }
+    let _ = try std.sys.Stdio.write_out(msg)
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { out.push(a); i += 1u64 }
+            .None => break,
+        }
+    }
+    out
+}
+
+pub struct CliOpts {
+    pub command: str,
+    pub sub_arg: str,
+    pub config_file: str,
+    pub token: str,
+    pub token_file: str,
+    pub credentials_file: str,
+    pub url: str,
+    pub url_set: bool,
+    pub ha: u8,
+    pub ha_set: bool,
+    pub edge_region: str,
+    pub edge_ip_version: str,
+    pub grace_period: str,
+    pub host_header: str,
+    pub origin_server_name: str,
+    pub match_sni_to_host: bool,
+    pub origin_ca: str,
+    pub metrics: str,
+    pub loglevel: str,
+    pub output: str,
+    pub protocol: str,
+    pub no_color: bool,
+    pub quiet: bool,
+    pub show_help: bool,
+}
+
+priv fn take_flag_val(args: Vec<str>, mut i: u64, flag_name: str) -> str fails { TunnelError } {
+    i += 1u64
+    if i >= args.len() {
+        fail TunnelError.BadConfig { msg: "${flag_name} requires a value" }
+    }
+    args[i].clone()
+}
+
+pub fn parse_cli(args: Vec<str>) -> CliOpts fails { TunnelError } {
+    let opts = CliOpts {
+        command: "",
+        sub_arg: "",
+        config_file: "",
+        token: "",
+        token_file: "",
+        credentials_file: "",
+        url: "hello_world",
+        url_set: false,
+        ha: 4u8,
+        ha_set: false,
+        edge_region: "",
+        edge_ip_version: "",
+        grace_period: "",
+        host_header: "",
+        origin_server_name: "",
+        match_sni_to_host: false,
+        origin_ca: "",
+        metrics: "",
+        loglevel: "",
+        output: "",
+        protocol: "",
+        no_color: false,
+        quiet: false,
+        show_help: false,
+    }
+    if args.len() == 0u64 {
+        opts.show_help = true
+        return opts
+    }
+    let saw_tunnel = false
+    let saw_ingress = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" || a == "help" {
+            opts.show_help = true
+            return opts
+        } else if a == "-V" || a == "--version" || a == "version" {
+            opts.command = "version"
+            return opts
+        } else if a == "tunnel" && opts.command.len == 0u64 && !saw_tunnel {
+            saw_tunnel = true
+        } else if a == "ingress" && saw_tunnel && opts.command.len == 0u64 && !saw_ingress {
+            saw_ingress = true
+        } else if a == "validate" && saw_ingress && opts.command.len == 0u64 {
+            opts.command = "ingress-validate"
+        } else if a == "rule" && saw_ingress && opts.command.len == 0u64 {
+            opts.command = "ingress-rule"
+        } else if (a == "run" || a == "quick") && opts.command.len == 0u64 {
+            opts.command = a.clone()
+        } else if a == "-q" || a == "--quiet" {
+            opts.quiet = true
+        } else if a == "--no-color" {
+            opts.no_color = true
+        } else if a == "--no-autoupdate" {
+            () // Accepted as drop-in no-op for cloudflared compatibility.
+        } else if a == "--match-sni-to-host" {
+            opts.match_sni_to_host = true
+        } else if a == "-c" || a == "--config" {
+            opts.config_file = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--config=") {
+            opts.config_file = a[9u64 .. a.len].clone()
+        } else if a == "--token" {
+            opts.token = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--token=") {
+            opts.token = a[8u64 .. a.len].clone()
+        } else if a == "--token-file" {
+            opts.token_file = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--token-file=") {
+            opts.token_file = a[13u64 .. a.len].clone()
+        } else if a == "--credentials-file" {
+            opts.credentials_file = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--credentials-file=") {
+            opts.credentials_file = a[19u64 .. a.len].clone()
+        } else if a == "--url" {
+            opts.url = take_flag_val(args, mut i, a)?
+            opts.url_set = true
+        } else if a.starts_with("--url=") {
+            opts.url = a[6u64 .. a.len].clone()
+            opts.url_set = true
+        } else if a == "--ha" || a == "--ha-connections" {
+            let v = take_flag_val(args, mut i, a)?
+            let n = try { std.num.parse_u64(v)? } catch { _ => fail TunnelError.BadConfig { msg: "invalid --ha value" } }
+            if n < 1u64 || n > 4u64 { fail TunnelError.BadConfig { msg: "--ha must be 1..4" } }
+            opts.ha = n.to_u8()
+            opts.ha_set = true
+        } else if a.starts_with("--ha=") {
+            let n = try { std.num.parse_u64(a[5u64 .. a.len])? } catch { _ => fail TunnelError.BadConfig { msg: "invalid --ha value" } }
+            if n < 1u64 || n > 4u64 { fail TunnelError.BadConfig { msg: "--ha must be 1..4" } }
+            opts.ha = n.to_u8()
+            opts.ha_set = true
+        } else if a.starts_with("--ha-connections=") {
+            let n = try { std.num.parse_u64(a[17u64 .. a.len])? } catch { _ => fail TunnelError.BadConfig { msg: "invalid --ha-connections value" } }
+            if n < 1u64 || n > 4u64 { fail TunnelError.BadConfig { msg: "--ha-connections must be 1..4" } }
+            opts.ha = n.to_u8()
+            opts.ha_set = true
+        } else if a == "--region" {
+            opts.edge_region = ascii_lower_str(take_flag_val(args, mut i, a)?)
+        } else if a.starts_with("--region=") {
+            opts.edge_region = ascii_lower_str(a[9u64 .. a.len].clone())
+        } else if a == "--edge-ip-version" {
+            opts.edge_ip_version = ascii_lower_str(take_flag_val(args, mut i, a)?)
+        } else if a.starts_with("--edge-ip-version=") {
+            opts.edge_ip_version = ascii_lower_str(a[18u64 .. a.len].clone())
+        } else if a == "--grace-period" {
+            opts.grace_period = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--grace-period=") {
+            opts.grace_period = a[15u64 .. a.len].clone()
+        } else if a == "--host-header" || a == "--http-host-header" {
+            opts.host_header = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--host-header=") {
+            opts.host_header = a[14u64 .. a.len].clone()
+        } else if a.starts_with("--http-host-header=") {
+            opts.host_header = a[19u64 .. a.len].clone()
+        } else if a == "--origin-server-name" {
+            opts.origin_server_name = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--origin-server-name=") {
+            opts.origin_server_name = a[21u64 .. a.len].clone()
+        } else if a == "--origin-ca" || a == "--origin-ca-pool" {
+            opts.origin_ca = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--origin-ca=") {
+            opts.origin_ca = a[12u64 .. a.len].clone()
+        } else if a.starts_with("--origin-ca-pool=") {
+            opts.origin_ca = a[17u64 .. a.len].clone()
+        } else if a == "--metrics" {
+            opts.metrics = take_flag_val(args, mut i, a)?
+        } else if a.starts_with("--metrics=") {
+            opts.metrics = a[10u64 .. a.len].clone()
+        } else if a == "--loglevel" {
+            opts.loglevel = ascii_lower_str(take_flag_val(args, mut i, a)?)
+        } else if a.starts_with("--loglevel=") {
+            opts.loglevel = ascii_lower_str(a[11u64 .. a.len].clone())
+        } else if a == "--output" {
+            opts.output = ascii_lower_str(take_flag_val(args, mut i, a)?)
+        } else if a.starts_with("--output=") {
+            opts.output = ascii_lower_str(a[9u64 .. a.len].clone())
+        } else if a == "--protocol" {
+            opts.protocol = ascii_lower_str(take_flag_val(args, mut i, a)?)
+        } else if a.starts_with("--protocol=") {
+            opts.protocol = ascii_lower_str(a[11u64 .. a.len].clone())
+        } else if !a.starts_with("-") && opts.command == "ingress-rule" && opts.sub_arg.len == 0u64 {
+            opts.sub_arg = a.clone()
+        } else if !a.starts_with("-") && opts.command == "run" && opts.sub_arg.len == 0u64 {
+            // Accept optional trailing tunnel UUID/name for drop-in `cloudflared tunnel run <TUNNEL>` scripts.
+            opts.sub_arg = a.clone()
+        } else {
+            fail TunnelError.BadConfig { msg: "unknown argument '${a}'" }
+        }
+        i += 1u64
+    }
+    // `veind tunnel --url http://...` => drop-in alias for `veind quick --url http://...`
+    if opts.command.len == 0u64 && saw_tunnel && opts.url_set {
+        opts.command = "quick"
+    }
+    if opts.command.len == 0u64 {
+        opts.show_help = true
+    }
+    opts
+}
+
+/// Applies standard `cloudflared` `TUNNEL_*` environment variable defaults to `opts`
+/// while preserving CLI flag precedence (`CLI flag > TUNNEL_* env > config.yml > default`).
+pub fn apply_env_to_cli(mut opts: CliOpts) needs { std.sys.Env } fails { TunnelError } {
+    if opts.config_file.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_CONFIG") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.config_file = t } }
+            .None => ()
+        }
+    }
+    if !opts.url_set {
+        match std.sys.Env.var("TUNNEL_URL") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.url = t; opts.url_set = true } }
+            .None => ()
+        }
+    }
+    if opts.metrics.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_METRICS") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.metrics = t } }
+            .None => ()
+        }
+    }
+    if opts.loglevel.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_LOGLEVEL") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.loglevel = ascii_lower_str(t) } }
+            .None => ()
+        }
+    }
+    if opts.output.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_LOG_OUTPUT") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.output = ascii_lower_str(t) } }
+            .None => ()
+        }
+    }
+    if opts.output.len == 0u64 {
+        match std.sys.Env.var("VEIND_OUTPUT") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.output = ascii_lower_str(t) } }
+            .None => ()
+        }
+    }
+    if opts.edge_ip_version.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_EDGE_IP_VERSION") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.edge_ip_version = ascii_lower_str(t) } }
+            .None => ()
+        }
+    }
+    if opts.edge_region.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_REGION") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.edge_region = ascii_lower_str(t) } }
+            .None => ()
+        }
+    }
+    if !opts.ha_set {
+        match std.sys.Env.var("TUNNEL_HA_CONNECTIONS") {
+            .Some(v) => {
+                let t = v.trim()
+                if t.len > 0u64 {
+                    let n = try { std.num.parse_u64(t)? } catch { _ => fail TunnelError.BadConfig { msg: "invalid TUNNEL_HA_CONNECTIONS '${t}'" } }
+                    if n < 1u64 || n > 4u64 { fail TunnelError.BadConfig { msg: "TUNNEL_HA_CONNECTIONS must be 1..4" } }
+                    opts.ha = n.to_u8()
+                    opts.ha_set = true
+                }
+            }
+            .None => ()
+        }
+    }
+    if opts.grace_period.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_GRACE_PERIOD") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.grace_period = t } }
+            .None => ()
+        }
+    }
+    if opts.origin_ca.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_ORIGIN_CA_POOL") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.origin_ca = t } }
+            .None => ()
+        }
+    }
+    if opts.protocol.len == 0u64 {
+        match std.sys.Env.var("TUNNEL_TRANSPORT_PROTOCOL") {
+            .Some(v) => { let t = v.trim(); if t.len > 0u64 { opts.protocol = ascii_lower_str(t) } }
+            .None => ()
+        }
+    }
+}
+
+priv fn parse_output_json(s: str) -> Option<bool> {
+    let low = ascii_lower_str(s.trim())
+    if low == "" || low == "text" || low == "default" { return .Some(false) }
+    if low == "json" { return .Some(true) }
+    .None
+}
+
+priv fn emit_cli_log(level: LogLevel, tag: str, msg: str, json_logs: bool, use_color: bool) needs { std.sys.Stdio, std.sys.Clock } {
+    let ts = if json_logs { std.time.format_rfc3339(std.sys.Clock.wall()) } else { "" }
+    std.sys.Stdio.eprintln(format_log_line(level, tag, msg, json_logs, use_color, ts))
+}
+
+priv fn should_use_color(no_color_flag: bool) -> bool needs { std.sys.Env } {
+    if no_color_flag { return false }
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => if v.len > 0u64 { return false },
+        .None => ()
+    }
+    match std.sys.Env.var("TERM") {
+        .Some(t) => t != "dumb" && t.len > 0u64,
+        .None => false,
+    }
+}
+
+priv fn print_banner(mode: str, target_desc: str, use_color: bool) needs { std.sys.Stdio } {
+    if use_color {
+        std.sys.Stdio.eprintln("")
+        std.sys.Stdio.eprintln("  \x1b[1;38;2;220;31;58mVEIND\x1b[0m \x1b[90mv${VEIND_VERSION} · pure-Blood TLS 1.3 + HTTP/2 · zero GC\x1b[0m")
+        std.sys.Stdio.eprintln("  \x1b[90mmode\x1b[0m     ${mode}")
+        std.sys.Stdio.eprintln("  \x1b[90morigin\x1b[0m   ${target_desc}")
+        std.sys.Stdio.eprintln("")
+    } else {
+        std.sys.Stdio.eprintln("veind v${VEIND_VERSION} (${mode}) -> ${target_desc}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let args = collect_args()
+        let opts = match try parse_cli(args) {
+            .Ok(o) => o,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("veind: ${e}")
+                std.sys.Stdio.eprintln("Run `veind --help` for usage.")
+                return 2u8
+            }
+        }
+        if opts.show_help {
+            print_usage()
+            return 0u8
+        }
+        if opts.command == "version" {
+            let arch = try { std.bytes.to_str(connector_arch_bytes())? } catch { _ => "unknown" }
+            let _ = try std.sys.Stdio.write_out("veind ${VEIND_VERSION} (${arch}, pure-Blood TLS 1.3 + HTTP/2 + Cap'n Proto)\n")
+            return 0u8
+        }
+
+        match try apply_env_to_cli(mut opts) {
+            .Ok(_) => (),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("veind: ${e}")
+                return 2u8
+            }
+        }
+
+        let .Some(json_logs) = parse_output_json(opts.output) else {
+            std.sys.Stdio.eprintln("veind: invalid --output '${opts.output}' (use text or json)")
+            return 2u8
+        }
+        let use_color = should_use_color(opts.no_color) && !json_logs
+        let cfg_path = opts.config_file.clone()
+
+        // Offline ingress subcommands (`veind tunnel ingress validate|rule`).
+        if opts.command == "ingress-validate" || opts.command == "ingress-rule" {
+            if cfg_path.len == 0u64 {
+                std.sys.Stdio.eprintln("veind: --config <PATH> is required for `tunnel ingress` commands")
+                return 2u8
+            }
+            let ycfg = match try load_yaml_config_file(cfg_path) {
+                .Ok(y) => y,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("veind: validation failed: ${e}")
+                    return 1u8
+                }
+            }
+            if !ycfg.has_ingress {
+                std.sys.Stdio.eprintln("veind: config '${cfg_path}' does not contain an `ingress:` list")
+                return 1u8
+            }
+            for w in ycfg.warnings {
+                std.sys.Stdio.eprintln("WRN ${w}")
+            }
+            if opts.command == "ingress-validate" {
+                let _ = try std.sys.Stdio.write_out("OK: ${ycfg.ingress.rules.len()} ingress rule(s) valid in ${cfg_path}\n")
+                return 0u8
+            }
+            if opts.sub_arg.len == 0u64 {
+                std.sys.Stdio.eprintln("veind: usage: veind tunnel ingress rule <URL> --config <PATH>")
+                return 2u8
+            }
+            match match_ingress_url(ycfg.ingress, opts.sub_arg) {
+                .Some((idx, rule)) => {
+                    let h_disp = if rule.hostname.len > 0u64 { rule.hostname } else { "*" }
+                    let p_disp = if rule.path.len > 0u64 { rule.path } else { "*" }
+                    let _ = try std.sys.Stdio.write_out("Matched rule #${idx}\n\thostname: ${h_disp}\n\tpath:     ${p_disp}\n\tservice:  ${rule.service.describe()}\n")
+                    return 0u8
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("No ingress rule matched '${opts.sub_arg}'")
+                    return 1u8
+                }
+            }
+        }
+
+        // Optional YAML configuration file.
+        let yaml_opt: Option<YamlTunnelConfig> = if cfg_path.len > 0u64 {
+            match try load_yaml_config_file(cfg_path) {
+                .Ok(y) => Option.Some(move y),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("veind: ${e}")
+                    return 2u8
+                }
+            }
+        } else {
+            Option.None
+        }
+
+        if opts.protocol.len > 0u64 && opts.protocol != "http2" && opts.protocol != "auto" && !opts.quiet {
+            emit_cli_log(LogLevel.Warn, "cli", "protocol '${opts.protocol}' requested — veind uses pure-Blood HTTP/2 (TCP:7844)", json_logs, use_color)
+        }
+
+        // Merge CLI overrides over YAML defaults.
+        let base_or = match yaml_opt {
+            .Some(ref_y) => OriginRequestConfig.clone_cfg(ref_y.global_origin_req),
+            .None => OriginRequestConfig.default_cfg(),
+        }
+        if opts.host_header.len > 0u64 { base_or.http_host_header = opts.host_header.clone() }
+        if opts.origin_server_name.len > 0u64 { base_or.origin_server_name = opts.origin_server_name.clone() }
+        if opts.match_sni_to_host { base_or.match_sni_to_host = true }
+        if opts.origin_ca.len > 0u64 { base_or.ca_pool_path = opts.origin_ca.clone() }
+
+        let eff_url = if opts.url_set {
+            opts.url.clone()
+        } else {
+            match yaml_opt {
+                .Some(ref_y) => if ref_y.url.len > 0u64 { ref_y.url.clone() } else { opts.url.clone() },
+                .None => opts.url.clone(),
+            }
+        }
+
+        let ingress = match yaml_opt {
+            .Some(ref_y) => {
+                if !opts.quiet {
+                    for w in ref_y.warnings {
+                        emit_cli_log(LogLevel.Warn, "config", w, json_logs, use_color)
+                    }
+                }
+                if ref_y.has_ingress && !opts.url_set {
+                    IngressConfig { version: ref_y.ingress.version, rules: ref_y.ingress.rules.clone() }
+                } else {
+                    match try IngressConfig.single_origin(eff_url, base_or) {
+                        .Ok(ic) => ic,
+                        .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                    }
+                }
+            }
+            .None => {
+                match try IngressConfig.single_origin(eff_url, base_or) {
+                    .Ok(ic) => ic,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                }
+            }
+        }
+
+        let eff_ca = if opts.origin_ca.len > 0u64 { opts.origin_ca.clone() } else { base_or.ca_pool_path.clone() }
+
+        let creds = if opts.command == "quick" {
+            if !opts.quiet {
+                emit_cli_log(LogLevel.Info, "quick", "requesting ephemeral tunnel from api.trycloudflare.com...", json_logs, use_color)
+            }
+            let qt = match try create_quick_tunnel(eff_ca) {
+                .Ok(q) => q,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("veind: quick tunnel failed: ${e}")
+                    return 1u8
+                }
+            }
+            let svc_desc = if ingress.rules.len() > 0u64 { ingress.rules[0].service.describe() } else { eff_url.clone() }
+            if json_logs {
+                let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+                let e_url = json_escape_str("https://${qt.hostname}")
+                let e_org = json_escape_str(svc_desc)
+                let e_ts = json_escape_str(ts)
+                std.sys.Stdio.eprintln("{\"time\":\"${e_ts}\",\"level\":\"info\",\"component\":\"quick\",\"url\":\"${e_url}\",\"origin\":\"${e_org}\",\"message\":\"quick tunnel ready\"}")
+            } else if use_color {
+                std.sys.Stdio.eprintln("")
+                std.sys.Stdio.eprintln("  \x1b[1;38;2;220;31;58mVEIND\x1b[0m \x1b[90mv${VEIND_VERSION} · pure-Blood TLS 1.3 + HTTP/2 · zero GC\x1b[0m")
+                std.sys.Stdio.eprintln("  \x1b[90murl\x1b[0m      \x1b[1;97mhttps://${qt.hostname}\x1b[0m")
+                std.sys.Stdio.eprintln("  \x1b[90morigin\x1b[0m   ${svc_desc}")
+                std.sys.Stdio.eprintln("")
+            } else {
+                std.sys.Stdio.eprintln("")
+                std.sys.Stdio.eprintln("  Quick Tunnel URL:  https://${qt.hostname}")
+                std.sys.Stdio.eprintln("  Forwarding to:     ${svc_desc}")
+                std.sys.Stdio.eprintln("")
+            }
+            qt.creds
+        } else {
+            let y_tok = match yaml_opt { .Some(y) => y.token.clone(), .None => "" }
+            let y_tfile = match yaml_opt { .Some(y) => y.token_file.clone(), .None => "" }
+            let y_cfile = match yaml_opt { .Some(y) => y.credentials_file.clone(), .None => "" }
+            let env_tok = match std.sys.Env.var("TUNNEL_TOKEN") { .Some(v) => v.trim(), .None => "" }
+            let env_tfile = match std.sys.Env.var("TUNNEL_TOKEN_FILE") { .Some(v) => v.trim(), .None => "" }
+            let env_cfile = match std.sys.Env.var("TUNNEL_CRED_FILE") { .Some(v) => v.trim(), .None => "" }
+
+            let parsed_creds = if opts.token.len > 0u64 {
+                match try parse_token(opts.token) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                }
+            } else if opts.token_file.len > 0u64 {
+                match try load_token_file(opts.token_file) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                }
+            } else if opts.credentials_file.len > 0u64 {
+                match try load_credentials_file(opts.credentials_file) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                }
+            } else if env_tok.len > 0u64 {
+                match try parse_token(env_tok) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: TUNNEL_TOKEN invalid: ${e}"); return 2u8 }
+                }
+            } else if env_tfile.len > 0u64 {
+                match try load_token_file(env_tfile) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: TUNNEL_TOKEN_FILE invalid: ${e}"); return 2u8 }
+                }
+            } else if env_cfile.len > 0u64 {
+                match try load_credentials_file(env_cfile) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: TUNNEL_CRED_FILE invalid: ${e}"); return 2u8 }
+                }
+            } else if y_tok.len > 0u64 {
+                match try parse_token(y_tok) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                }
+            } else if y_tfile.len > 0u64 {
+                match try load_token_file(y_tfile) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                }
+            } else if y_cfile.len > 0u64 {
+                match try load_credentials_file(y_cfile) {
+                    .Ok(c) => c,
+                    .Err(e) => { std.sys.Stdio.eprintln("veind: ${e}"); return 2u8 }
+                }
+            } else {
+                std.sys.Stdio.eprintln("veind: missing credentials (pass --token, --token-file, --credentials-file, --config, or set $$TUNNEL_TOKEN / $$TUNNEL_CRED_FILE)")
+                return 2u8
+            }
+            if !opts.quiet {
+                let target_desc = if ingress.rules.len() > 1u64 {
+                    "${ingress.rules.len()} local ingress rules (${cfg_path})"
+                } else if ingress.rules.len() == 1u64 {
+                    ingress.rules[0].service.describe()
+                } else {
+                    "remote Zero Trust ingress"
+                }
+                if json_logs {
+                    emit_cli_log(LogLevel.Info, "veind", "starting veind v${VEIND_VERSION} (named tunnel) origin=${target_desc}", true, false)
+                } else {
+                    print_banner("named tunnel", target_desc, use_color)
+                }
+            }
+            parsed_creds
+        }
+
+        let ha_count: u8 = if opts.ha_set {
+            opts.ha
+        } else {
+            let y_ha: u8 = match yaml_opt { .Some(y) => y.ha_connections, .None => 0u8 }
+            if y_ha > 0u8 { y_ha } else if opts.command == "quick" { 2u8 } else { 4u8 }
+        }
+
+        let eff_metrics = if opts.metrics.len > 0u64 {
+            opts.metrics.clone()
+        } else {
+            match yaml_opt { .Some(y) => y.metrics.clone(), .None => "" }
+        }
+
+        let eff_region = if opts.edge_region.len > 0u64 {
+            opts.edge_region.clone()
+        } else {
+            match yaml_opt { .Some(y) => y.edge_region.clone(), .None => "" }
+        }
+
+        let eff_ip_str = if opts.edge_ip_version.len > 0u64 {
+            opts.edge_ip_version.clone()
+        } else {
+            match yaml_opt { .Some(y) => y.edge_ip_version.clone(), .None => "" }
+        }
+        let .Some(edge_ip_ver) = parse_edge_ip_version(eff_ip_str) else {
+            std.sys.Stdio.eprintln("veind: invalid --edge-ip-version '${eff_ip_str}' (use auto, 4, or 6)")
+            return 2u8
+        }
+
+        let eff_lvl_str = if opts.loglevel.len > 0u64 {
+            opts.loglevel.clone()
+        } else {
+            match yaml_opt { .Some(y) => y.loglevel.clone(), .None => "" }
+        }
+        let .Some(log_level) = parse_log_level(eff_lvl_str) else {
+            std.sys.Stdio.eprintln("veind: invalid --loglevel '${eff_lvl_str}' (use debug, info, warn, or error)")
+            return 2u8
+        }
+
+        let eff_grace_ms: u64 = if opts.grace_period.len > 0u64 {
+            match parse_duration_ms(opts.grace_period) {
+                .Some(ms) => ms,
+                .None => {
+                    std.sys.Stdio.eprintln("veind: invalid --grace-period '${opts.grace_period}' (e.g. 30s, 5s, 0s)")
+                    return 2u8
+                }
+            }
+        } else {
+            let yg: u64 = match yaml_opt { .Some(y) => y.grace_period_ms, .None => 0u64 }
+            if yg > 0u64 { yg } else { 30_000u64 }
+        }
+
+        let cfg = TunnelConfig {
+            creds: move creds,
+            ha_connections: ha_count,
+            dispatch_mode: DispatchMode.ReverseProxy,
+            fallback_ingress: move ingress,
+            ca_pem_path: eff_ca,
+            metrics_addr: eff_metrics,
+            quiet: opts.quiet,
+            log_level,
+            use_color,
+            json_logs,
+            config_file_path: cfg_path,
+            edge_region: eff_region,
+            edge_ip_version: edge_ip_ver,
+            grace_period_ms: eff_grace_ms,
+            edge_override: .None,
+            edge_ca_pem: "",
+            edge_sni: "",
+        }
+        run_proxy(move cfg)
+        0u8
+    }
+}

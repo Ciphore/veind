@@ -1,0 +1,33 @@
+// Example: embedding veind directly inside a Blood program with zero sidecar daemon.
+//
+// Add `veind` as a dependency in your package.blood, implement `veind.OriginHandler`,
+// and expose your in-process handler over Cloudflare's edge network directly.
+namespace example
+
+layer HelloApp: veind.OriginHandler {
+    fn handle(req: veind.TunnelRequest) -> veind.TunnelResponse {
+        if req.path == "/healthz" {
+            return veind.TunnelResponse.ok_text("ok\n")
+        }
+        let ip = req.header("cf-connecting-ip") ?? "unknown"
+        veind.TunnelResponse.ok_json("{\"service\":\"hello-app\",\"path\":\"${req.path}\",\"client_ip\":\"${ip}\"}\n")
+    }
+}
+
+pub fn main() -> u8 {
+    // Provide `tls.Unaudited` for zero-FFI pure-Blood TLS 1.3 (works on static musl too),
+    // or swap in `tls.awslc.Sys, tls.awslc.Live` (Blood 0.0.28+) for statically linked AWS-LC.
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, HelloApp } {
+        let qt = match try veind.create_quick_tunnel("") {
+            .Ok(q) => q,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("failed to create quick tunnel: ${e}")
+                return 1u8
+            }
+        }
+        std.sys.Stdio.eprintln("Serving in-process Blood handler at https://${qt.hostname}")
+        let cfg = veind.TunnelConfig.for_handler(move qt.creds)
+        veind.run_with_handler(move cfg)
+        0u8
+    }
+}
